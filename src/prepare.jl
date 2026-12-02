@@ -656,14 +656,31 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
     # Plane-wave / far-field check: each object point illuminates the metasurface as an exact
     # spherical wave (see efield_point_source in forward.jl); the worst case (largest deviation
     # from a plane wave) is the closest point in z and the shortest wavelength. max_phase_error_rad
-    # is the paraxial/Fresnel quadratic phase term, valid only when paraxial_ratio (= tan of the
-    # half-angle the aperture subtends from the object point) is itself small -- is_paraxial gates
-    # whether max_phase_error_rad/is_farfield (and min_phase_error_rad/is_not_farfield, below) can
-    # be trusted at all.
+    # is the paraxial/Fresnel quadratic phase term, valid only when paraxial_ratio_onaxis (= tan of
+    # the half-angle the aperture subtends from an ON-AXIS object point at z_min) is itself small --
+    # is_paraxial_onaxis gates whether max_phase_error_rad/is_farfield (and
+    # min_phase_error_rad/is_not_farfield, below -- evaluated at z_max, where the ratio is smaller,
+    # so checking at z_min is conservative for it) can be trusted at all. Both phase-error formulas
+    # are on-axis derivations, so the on-axis ratio is the right gate for them.
+    #
+    # paraxial_ratio_offaxis is the locally-periodic-approximation (LPA) / normal-incidence
+    # criterion instead: get_near_field's surrogate assumes each unit cell is normally illuminated,
+    # and the worst-case incidence angle is from a point at the object's EDGE to the OPPOSITE edge
+    # of the metasurface. In the shift-invariant model an object point at sensor offset x_img images
+    # from lateral position x_obj = x_img·z/f, so the object's half-width at depth z is
+    # (objN·binN·unit_cell_length/2)·z/f -- its angular half-width is depth-independent. Both
+    # lateral distances share the same z, so the tangents add exactly:
+    #   tan θ_max = (D/2 + x_obj)/z = paraxial_ratio_onaxis + objN·binN·unit_cell_length/(2f).
+    # z_min is still the worst case (the aperture term is largest there; the object term is
+    # z-independent). Always ≥ paraxial_ratio_onaxis. The 0.1 cutoff is provisional for this use --
+    # ideally it would come from the surrogate's own incidence-angle sensitivity.
     z_min_μm = min(abs(imghp.PSF_zlb_μm), abs(imghp.PSF_zub_μm))
     z_max_μm = max(abs(imghp.PSF_zlb_μm), abs(imghp.PSF_zub_μm))
-    paraxial_ratio = (metasurface_size_μm / 2) / z_min_μm
-    is_paraxial = paraxial_ratio < 0.1
+    paraxial_ratio_onaxis = (metasurface_size_μm / 2) / z_min_μm
+    is_paraxial_onaxis = paraxial_ratio_onaxis < 0.1
+    object_half_angle_ratio = imghp.objN * imghp.binN * php.unit_cell_length_μm / (2 * php.focal_length_μm)
+    paraxial_ratio_offaxis = paraxial_ratio_onaxis + object_half_angle_ratio
+    is_paraxial_offaxis = paraxial_ratio_offaxis < 0.1
     max_phase_error_rad = π * metasurface_size_μm^2 / (4 * php.λlb_μm * z_min_μm)
     is_farfield = max_phase_error_rad < π / 8
 
@@ -687,7 +704,9 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
     # the WHOLE aperture (it isn't, and doesn't need to be -- any focusing lens curves its wavefront
     # by design); this one asks whether it's flat across a SINGLE unit cell, which is what LPA
     # actually requires. Same derivation as max_phase_error_rad, with unit_cell_length_μm in place
-    # of metasurface_size_μm.
+    # of metasurface_size_μm. This only tests wavefront curvature within one cell, a much weaker
+    # condition than the incidence-angle (normal-incidence) requirement that
+    # paraxial_ratio_offaxis/is_paraxial_offaxis above checks.
     max_phase_error_per_cell_rad = π * php.unit_cell_length_μm^2 / (4 * php.λlb_μm * z_min_μm)
     is_LPA_valid = max_phase_error_per_cell_rad < π / 8
 
@@ -710,7 +729,9 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
     system_params = (; image_pixel_size_μm, image_size_μm, metasurface_size_μm, metasurface_size_cm,
                         NA, f_number, FOV_degrees, λmid_μm, difflim_λlb_μm, difflim_λmid_μm, difflim_λub_μm,
                         n_object_pixels, n_image_pixels, overdetermination_ratio, is_overdetermined,
-                        z_min_μm, z_max_μm, paraxial_ratio, is_paraxial, max_phase_error_rad, is_farfield,
+                        z_min_μm, z_max_μm, paraxial_ratio_onaxis, is_paraxial_onaxis,
+                        object_half_angle_ratio, paraxial_ratio_offaxis, is_paraxial_offaxis,
+                        max_phase_error_rad, is_farfield,
                         min_phase_error_rad, is_not_farfield,
                         max_phase_error_per_cell_rad, is_LPA_valid,
                         object_zlb_μm, object_zub_μm, is_object_within_PSF_bounds,
@@ -730,8 +751,10 @@ function system_param_warnings(system_params)
     warnings = String[]
     system_params.is_overdetermined || push!(warnings,
         "system is not overdetermined (overdetermination_ratio = $(system_params.overdetermination_ratio) ≤ 1): more object unknowns than sensor measurements")
-    system_params.is_paraxial || push!(warnings,
-        "paraxial approximation does not hold (paraxial_ratio = $(system_params.paraxial_ratio) ≥ 0.1): max_phase_error_rad/is_farfield and min_phase_error_rad/is_not_farfield may not be reliable")
+    system_params.is_paraxial_onaxis || push!(warnings,
+        "on-axis paraxial approximation does not hold (paraxial_ratio_onaxis = $(system_params.paraxial_ratio_onaxis) ≥ 0.1): max_phase_error_rad/is_farfield and min_phase_error_rad/is_not_farfield may not be reliable")
+    system_params.is_paraxial_offaxis || push!(warnings,
+        "off-axis paraxial approximation does not hold (paraxial_ratio_offaxis = $(system_params.paraxial_ratio_offaxis) ≥ 0.1): the worst-case incidence angle on the metasurface (from the object's edge to the opposite edge of the metasurface, at the closest PSF depth) may be too large for the normal-incidence surrogate (locally-periodic approximation) to be accurate")
     system_params.is_not_farfield || push!(warnings,
         "object illumination is too far-field/plane-wave-like at the farthest sampled depth (min_phase_error_rad = $(system_params.min_phase_error_rad) ≤ π/8): different depths may be indistinguishable to the metasurface")
     system_params.is_LPA_valid || push!(warnings,
