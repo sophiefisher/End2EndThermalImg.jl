@@ -421,7 +421,7 @@ function write_params_summary(filepath, php, imghp, opthp, rechp, system_params,
         write_param_lines(io, :rechp, rechp)
         println(io)
         write_param_lines(io, :system_params, system_params)
-        for n in system_param_notes(system_params)
+        for n in system_param_notes(system_params, php, imghp)
             println(io, "NOTE: ", n)
         end
         for w in system_param_warnings(system_params)
@@ -630,6 +630,15 @@ prepare_image_buf(imghp) = Array{Float64}(undef, imghp.imgN, imghp.imgN)
 # also threaded through to write_params_summary by callers that want it recorded in params.txt
 # (e.g. run_and_save_outer_optimization_distributed, src/optimize.jl).
 const PARAXIAL_RATIO_THRESHOLD = 0.1  # tan θ cutoff shared by is_paraxial_onaxis/is_paraxial_offaxis/z_paraxial_limit_μm
+const FARFIELD_PHASE_THRESHOLD = π / 8  # aperture-edge quadratic phase cutoff shared by is_farfield/is_not_farfield/z_farfield_limit_μm, and the depth-bin spacing δ
+
+# Depth-bin helpers (see the "Distinguishable-depth-bin counts" comment in compute_system_parameters).
+# depth_bin_scale_μm is the depth at which the aperture-edge curvature phase π·D²/(4λz) equals one
+# bin (FARFIELD_PHASE_THRESHOLD) -- i.e. the far-field distance at wavelength λ (2D²/λ for δ = π/8).
+# Bin edges counted outward from it sit at depth_bin_scale_μm/m, m = 1, 2, 3, ...
+depth_bin_scale_μm(D_μm, λ_μm) = π * D_μm^2 / (4 * λ_μm * FARFIELD_PHASE_THRESHOLD)
+n_depth_bins(z_near_μm, z_far_μm, D_μm, λ_μm) = depth_bin_scale_μm(D_μm, λ_μm) * (1 / z_near_μm - 1 / z_far_μm)
+depth_bin_width_μm(z_μm, D_μm, λ_μm) = z_μm^2 / depth_bin_scale_μm(D_μm, λ_μm)
 
 function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperParams, rechp::ReconstructionHyperParams)
     image_pixel_size_μm = imghp.binN * php.unit_cell_length_μm
@@ -695,7 +704,7 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
     z_paraxial_limit_μm = object_half_angle_ratio < PARAXIAL_RATIO_THRESHOLD ?
         (metasurface_size_μm / 2) / (PARAXIAL_RATIO_THRESHOLD - object_half_angle_ratio) : Inf
     max_phase_error_rad = π * metasurface_size_μm^2 / (4 * php.λlb_μm * z_min_μm)
-    is_farfield = max_phase_error_rad < π / 8
+    is_farfield = max_phase_error_rad < FARFIELD_PHASE_THRESHOLD
 
     # Depth-distinguishability check: we need the OPPOSITE of the far-field check above to hold at
     # every sampled depth -- if any depth is far enough to look like a plane wave, it becomes
@@ -706,8 +715,28 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
     # λlb_μm because that's the worst case for a "< π/8" bound (shortest wavelength -> largest phase
     # error); min_phase_error_rad needs the worst case for a "> π/8" bound instead, which is the
     # longest wavelength (λub_μm, smallest phase error).
+    #
+    # z_farfield_limit_μm inverts this check: the largest |z| at which min_phase_error_rad still
+    # exceeds FARFIELD_PHASE_THRESHOLD, i.e. π·D²/(4·λub·threshold) -- which for threshold = π/8 is
+    # the Fraunhofer distance 2D²/λub. λub (not λlb) so that every wavelength in the band still sees a
+    # curved wavefront at every allowed depth, matching min_phase_error_rad above (so the NOTE and the
+    # is_not_farfield warning always agree).
     min_phase_error_rad = π * metasurface_size_μm^2 / (4 * php.λub_μm * z_max_μm)
-    is_not_farfield = min_phase_error_rad > π / 8
+    is_not_farfield = min_phase_error_rad > FARFIELD_PHASE_THRESHOLD
+    z_farfield_limit_μm = depth_bin_scale_μm(metasurface_size_μm, php.λub_μm)
+
+    # Distinguishable-depth-bin counts: the aperture-edge curvature phase φ(z) = π·D²/(4λz) maps
+    # depth onto a number, and two depths count as distinguishable when their φ differs by at least
+    # FARFIELD_PHASE_THRESHOLD (δ). Bins are therefore evenly spaced in 1/z, not z (width
+    # Δz ≈ z²/depth_bin_scale_μm, see depth_bin_width_μm). Reported at both band edges: λub is the
+    # worst case (fewest, widest bins -- guaranteed at every wavelength), λlb the best case
+    # (λub/λlb times more bins). "allowed" is z_paraxial_limit_μm..z_farfield_limit_μm (NaN if that
+    # range is empty); "PSF_range" is z_min_μm..z_max_μm.
+    has_allowed_range = isfinite(z_paraxial_limit_μm) && z_paraxial_limit_μm < z_farfield_limit_μm
+    n_depth_bins_allowed_λub = has_allowed_range ? n_depth_bins(z_paraxial_limit_μm, z_farfield_limit_μm, metasurface_size_μm, php.λub_μm) : NaN
+    n_depth_bins_allowed_λlb = has_allowed_range ? n_depth_bins(z_paraxial_limit_μm, z_farfield_limit_μm, metasurface_size_μm, php.λlb_μm) : NaN
+    n_depth_bins_PSF_range_λub = n_depth_bins(z_min_μm, z_max_μm, metasurface_size_μm, php.λub_μm)
+    n_depth_bins_PSF_range_λlb = n_depth_bins(z_min_μm, z_max_μm, metasurface_size_μm, php.λlb_μm)
 
     # Locally-periodic-approximation (LPA) check: get_near_field (forward.jl) computes the
     # transmitted field as incident_field .* surrogate.(geoms) -- i.e. each unit cell's transmission
@@ -745,13 +774,15 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
                         z_min_μm, z_max_μm, paraxial_ratio_onaxis, is_paraxial_onaxis,
                         object_half_angle_ratio, paraxial_ratio_offaxis, is_paraxial_offaxis,
                         z_paraxial_limit_μm, max_phase_error_rad, is_farfield,
-                        min_phase_error_rad, is_not_farfield,
+                        min_phase_error_rad, is_not_farfield, z_farfield_limit_μm,
+                        n_depth_bins_allowed_λub, n_depth_bins_allowed_λlb,
+                        n_depth_bins_PSF_range_λub, n_depth_bins_PSF_range_λlb,
                         max_phase_error_per_cell_rad, is_LPA_valid,
                         object_zlb_μm, object_zub_μm, is_object_within_PSF_bounds,
                         object_Tlb, object_Tub, is_T_background_within_object_Textent, is_T_background_at_midpoint,
                         is_z_middle_within_object_zextent, is_z_middle_at_midpoint)
     write_param_lines(stdout, :system_params, system_params)
-    for n in system_param_notes(system_params)
+    for n in system_param_notes(system_params, php, imghp)
         println("NOTE: ", n)
     end
     for w in system_param_warnings(system_params)
@@ -764,20 +795,74 @@ end
 # shared between the log (compute_system_parameters) and params.txt (write_params_summary), same
 # reasoning as system_param_warnings below. Depths are reported as |z| since PSF/object depths are
 # stored as negative numbers.
-function system_param_notes(system_params)
+#
+# Fixed-point, one decimal place (e.g. 11184810.7 rather than Julia's default 1.11848107e7) for a
+# non-negative depth, without pulling in Printf as a dependency just for this.
+_fixed1(x) = (r = round(Int, 10x); string(div(r, 10), ".", rem(r, 10)))
+
+# A length in μm, shown in whichever of m/cm/mm/μm keeps it readable, to 3 significant figures.
+function _fmt_length(x_μm)
+    x_μm >= 1e6 && return "$(round(x_μm / 1e6, sigdigits = 3)) m"
+    x_μm >= 1e4 && return "$(round(x_μm / 1e4, sigdigits = 3)) cm"
+    x_μm >= 1e2 && return "$(round(x_μm / 1e3, sigdigits = 3)) mm"
+    "$(round(x_μm, sigdigits = 3)) μm"
+end
+
+# One depth-bin table (system_param_notes): nearest/farthest depth with the bin width there at
+# λub/λlb, then the bin counts. `extra_lines` are appended verbatim (e.g. PSF sampling).
+function _depth_bin_table(title, near_label, z_near_μm, far_label, z_far_μm, n_λub, n_λlb, php, D_μm; extra_lines = String[])
+    row(a, b, c, d) = "  " * rpad(a, 30) * rpad(b, 12) * rpad(c, 22) * d
+    lines = [
+        "distinguishable depth bins across $title,",
+        "      δ = π/8 curvature-phase spacing, Δz ≈ z²·λ/(2D²):",
+        row("", "z", "Δz (λub = $(php.λub_μm) μm)", "Δz (λlb = $(php.λlb_μm) μm)"),
+        row(near_label, _fmt_length(z_near_μm),
+            _fmt_length(depth_bin_width_μm(z_near_μm, D_μm, php.λub_μm)),
+            _fmt_length(depth_bin_width_μm(z_near_μm, D_μm, php.λlb_μm))),
+        row(far_label, _fmt_length(z_far_μm),
+            _fmt_length(depth_bin_width_μm(z_far_μm, D_μm, php.λub_μm)),
+            _fmt_length(depth_bin_width_μm(z_far_μm, D_μm, php.λlb_μm))),
+        row("number of bins", "", string(round(n_λub, digits = 1)), string(round(n_λlb, digits = 1))),
+    ]
+    append!(lines, ["  " * l for l in extra_lines])
+    join(lines, "\n")
+end
+
+function system_param_notes(system_params, php::PhysicsHyperParams, imghp::ImagingHyperParams)
     notes = String[]
     z_lim = system_params.z_paraxial_limit_μm
     z_min = system_params.z_min_μm
     if isfinite(z_lim)
-        push!(notes, "object/PSF depths should satisfy |z| > $(round(z_lim, digits = 1)) μm " *
+        push!(notes, "object/PSF depths should satisfy |z| > $(_fixed1(z_lim)) μm " *
             "($(round(z_lim / 1e4, sigdigits = 3)) cm) to satisfy the off-axis paraxial approximation " *
             "(paraxial_ratio_offaxis < $PARAXIAL_RATIO_THRESHOLD); current closest PSF depth " *
-            "|z_min| = $(round(z_min, digits = 1)) μm ($(round(z_min / z_lim, sigdigits = 3))× the limit)")
+            "|z_min| = $(_fixed1(z_min)) μm ($(round(z_min / z_lim, sigdigits = 3))× the limit)")
     else
         push!(notes, "no depth satisfies the off-axis paraxial approximation: the object's angular " *
             "half-width alone (object_half_angle_ratio = $(system_params.object_half_angle_ratio)) is " *
             "≥ $PARAXIAL_RATIO_THRESHOLD")
     end
+    z_ff = system_params.z_farfield_limit_μm
+    z_max = system_params.z_max_μm
+    push!(notes, "object/PSF depths should satisfy |z| < $(_fixed1(z_ff)) μm " *
+        "($(round(z_ff / 1e6, sigdigits = 3)) m) so the farthest depth is distinguishable from a plane wave " *
+        "(min_phase_error_rad > π/8); current farthest PSF depth " *
+        "|z_max| = $(_fixed1(z_max)) μm ($(round(z_max / z_ff, sigdigits = 3))× the limit)")
+
+    D_μm = system_params.metasurface_size_μm
+    if isfinite(system_params.n_depth_bins_allowed_λub)
+        push!(notes, _depth_bin_table("the allowed range (z_paraxial_limit to z_farfield_limit)",
+            "z_paraxial_limit (nearest)", z_lim, "z_farfield_limit (farthest)", z_ff,
+            system_params.n_depth_bins_allowed_λub, system_params.n_depth_bins_allowed_λlb, php, D_μm))
+    else
+        push!(notes, "no allowed depth range: z_paraxial_limit ($(_fmt_length(z_lim))) is not below " *
+            "z_farfield_limit ($(_fmt_length(z_ff))), so no depth bins to report")
+    end
+    push!(notes, _depth_bin_table("the PSF range (PSF_zub_μm to PSF_zlb_μm)",
+        "PSF z_min (nearest)", z_min, "PSF z_max (farthest)", z_max,
+        system_params.n_depth_bins_PSF_range_λub, system_params.n_depth_bins_PSF_range_λlb, php, D_μm;
+        extra_lines = ["PSF sampling: PSF_zlen = $(imghp.PSF_zlen) depths, evenly spaced every " *
+                       "PSF_Δz = $(_fmt_length(imghp.PSF_Δz_μm))"]))
     notes
 end
 
