@@ -40,7 +40,7 @@ parse_αβ_init(s) = s == "auto" ? :auto : parse(Float64, s)
     php = PhysicsHyperParams(
         λlb_μm = 8.0,
         λub_μm = 12.0,
-        freq_order = 40,
+        freq_order = 20,
         focal_length_μm = 2.0e4,
         num_unit_cells = 2048,
         unit_cell_length_μm = 4.0,
@@ -71,7 +71,7 @@ parse_αβ_init(s) = s == "auto" ? :auto : parse(Float64, s)
     )
 
     opthp = OptimizeHyperParams(
-        geoms_init_type = "monochromatic",
+        geoms_init_type = "uniform",
         maxeval = 1000,        # outer (geoms, α, β) iterations. An earlier calibration (job
                                 # 6237610) estimated ~290s/iteration, but the actual production run
                                 # at that estimate (job 6238983, :auto-resolved α/β stuck near
