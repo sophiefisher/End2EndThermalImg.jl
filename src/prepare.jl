@@ -421,6 +421,9 @@ function write_params_summary(filepath, php, imghp, opthp, rechp, system_params,
         write_param_lines(io, :rechp, rechp)
         println(io)
         write_param_lines(io, :system_params, system_params)
+        for n in system_param_notes(system_params)
+            println(io, "NOTE: ", n)
+        end
         for w in system_param_warnings(system_params)
             println(io, "WARNING: ", w)
         end
@@ -626,6 +629,8 @@ prepare_image_buf(imghp) = Array{Float64}(undef, imghp.imgN, imghp.imgN)
 # as the job hyperparameters themselves, for a consistent log format. The returned NamedTuple is
 # also threaded through to write_params_summary by callers that want it recorded in params.txt
 # (e.g. run_and_save_outer_optimization_distributed, src/optimize.jl).
+const PARAXIAL_RATIO_THRESHOLD = 0.1  # tan θ cutoff shared by is_paraxial_onaxis/is_paraxial_offaxis/z_paraxial_limit_μm
+
 function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperParams, rechp::ReconstructionHyperParams)
     image_pixel_size_μm = imghp.binN * php.unit_cell_length_μm
     image_size_μm = image_pixel_size_μm * imghp.imgN
@@ -672,15 +677,23 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
     # lateral distances share the same z, so the tangents add exactly:
     #   tan θ_max = (D/2 + x_obj)/z = paraxial_ratio_onaxis + objN·binN·unit_cell_length/(2f).
     # z_min is still the worst case (the aperture term is largest there; the object term is
-    # z-independent). Always ≥ paraxial_ratio_onaxis. The 0.1 cutoff is provisional for this use --
-    # ideally it would come from the surrogate's own incidence-angle sensitivity.
+    # z-independent). Always ≥ paraxial_ratio_onaxis. The PARAXIAL_RATIO_THRESHOLD (0.1) cutoff is
+    # provisional for this use -- ideally it would come from the surrogate's own incidence-angle
+    # sensitivity.
+    #
+    # z_paraxial_limit_μm inverts the off-axis condition: the smallest |z| at which
+    # paraxial_ratio_offaxis equals the threshold, i.e. (D/2) / (threshold - object_half_angle_ratio).
+    # If the object's angular half-width alone already reaches the threshold, no depth satisfies it
+    # (Inf).
     z_min_μm = min(abs(imghp.PSF_zlb_μm), abs(imghp.PSF_zub_μm))
     z_max_μm = max(abs(imghp.PSF_zlb_μm), abs(imghp.PSF_zub_μm))
     paraxial_ratio_onaxis = (metasurface_size_μm / 2) / z_min_μm
-    is_paraxial_onaxis = paraxial_ratio_onaxis < 0.1
+    is_paraxial_onaxis = paraxial_ratio_onaxis < PARAXIAL_RATIO_THRESHOLD
     object_half_angle_ratio = imghp.objN * imghp.binN * php.unit_cell_length_μm / (2 * php.focal_length_μm)
     paraxial_ratio_offaxis = paraxial_ratio_onaxis + object_half_angle_ratio
-    is_paraxial_offaxis = paraxial_ratio_offaxis < 0.1
+    is_paraxial_offaxis = paraxial_ratio_offaxis < PARAXIAL_RATIO_THRESHOLD
+    z_paraxial_limit_μm = object_half_angle_ratio < PARAXIAL_RATIO_THRESHOLD ?
+        (metasurface_size_μm / 2) / (PARAXIAL_RATIO_THRESHOLD - object_half_angle_ratio) : Inf
     max_phase_error_rad = π * metasurface_size_μm^2 / (4 * php.λlb_μm * z_min_μm)
     is_farfield = max_phase_error_rad < π / 8
 
@@ -731,17 +744,41 @@ function compute_system_parameters(php::PhysicsHyperParams, imghp::ImagingHyperP
                         n_object_pixels, n_image_pixels, overdetermination_ratio, is_overdetermined,
                         z_min_μm, z_max_μm, paraxial_ratio_onaxis, is_paraxial_onaxis,
                         object_half_angle_ratio, paraxial_ratio_offaxis, is_paraxial_offaxis,
-                        max_phase_error_rad, is_farfield,
+                        z_paraxial_limit_μm, max_phase_error_rad, is_farfield,
                         min_phase_error_rad, is_not_farfield,
                         max_phase_error_per_cell_rad, is_LPA_valid,
                         object_zlb_μm, object_zub_μm, is_object_within_PSF_bounds,
                         object_Tlb, object_Tub, is_T_background_within_object_Textent, is_T_background_at_midpoint,
                         is_z_middle_within_object_zextent, is_z_middle_at_midpoint)
     write_param_lines(stdout, :system_params, system_params)
+    for n in system_param_notes(system_params)
+        println("NOTE: ", n)
+    end
     for w in system_param_warnings(system_params)
         @warn w
     end
     system_params
+end
+
+# Informational (always-printed, not conditional) human-readable lines about system_params --
+# shared between the log (compute_system_parameters) and params.txt (write_params_summary), same
+# reasoning as system_param_warnings below. Depths are reported as |z| since PSF/object depths are
+# stored as negative numbers.
+function system_param_notes(system_params)
+    notes = String[]
+    z_lim = system_params.z_paraxial_limit_μm
+    z_min = system_params.z_min_μm
+    if isfinite(z_lim)
+        push!(notes, "object/PSF depths should satisfy |z| > $(round(z_lim, digits = 1)) μm " *
+            "($(round(z_lim / 1e4, sigdigits = 3)) cm) to satisfy the off-axis paraxial approximation " *
+            "(paraxial_ratio_offaxis < $PARAXIAL_RATIO_THRESHOLD); current closest PSF depth " *
+            "|z_min| = $(round(z_min, digits = 1)) μm ($(round(z_min / z_lim, sigdigits = 3))× the limit)")
+    else
+        push!(notes, "no depth satisfies the off-axis paraxial approximation: the object's angular " *
+            "half-width alone (object_half_angle_ratio = $(system_params.object_half_angle_ratio)) is " *
+            "≥ $PARAXIAL_RATIO_THRESHOLD")
+    end
+    notes
 end
 
 # Human-readable messages for any system_params condition (computed by compute_system_parameters)
@@ -749,12 +786,13 @@ end
 # (write_params_summary, via plain println) so the conditions/wording can't drift between the two.
 function system_param_warnings(system_params)
     warnings = String[]
+    t = PARAXIAL_RATIO_THRESHOLD
     system_params.is_overdetermined || push!(warnings,
         "system is not overdetermined (overdetermination_ratio = $(system_params.overdetermination_ratio) ≤ 1): more object unknowns than sensor measurements")
     system_params.is_paraxial_onaxis || push!(warnings,
-        "on-axis paraxial approximation does not hold (paraxial_ratio_onaxis = $(system_params.paraxial_ratio_onaxis) ≥ 0.1): max_phase_error_rad/is_farfield and min_phase_error_rad/is_not_farfield may not be reliable")
+        "on-axis paraxial approximation does not hold (paraxial_ratio_onaxis = $(system_params.paraxial_ratio_onaxis) ≥ $t): max_phase_error_rad/is_farfield and min_phase_error_rad/is_not_farfield may not be reliable")
     system_params.is_paraxial_offaxis || push!(warnings,
-        "off-axis paraxial approximation does not hold (paraxial_ratio_offaxis = $(system_params.paraxial_ratio_offaxis) ≥ 0.1): the worst-case incidence angle on the metasurface (from the object's edge to the opposite edge of the metasurface, at the closest PSF depth) may be too large for the normal-incidence surrogate (locally-periodic approximation) to be accurate")
+        "off-axis paraxial approximation does not hold (paraxial_ratio_offaxis = $(system_params.paraxial_ratio_offaxis) ≥ $t): the worst-case incidence angle on the metasurface (from the object's edge to the opposite edge of the metasurface, at the closest PSF depth) may be too large for the normal-incidence surrogate (locally-periodic approximation) to be accurate")
     system_params.is_not_farfield || push!(warnings,
         "object illumination is too far-field/plane-wave-like at the farthest sampled depth (min_phase_error_rad = $(system_params.min_phase_error_rad) ≤ π/8): different depths may be indistinguishable to the metasurface")
     system_params.is_LPA_valid || push!(warnings,
