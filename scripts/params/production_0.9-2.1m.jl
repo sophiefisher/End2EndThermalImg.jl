@@ -1,0 +1,83 @@
+# Production hyperparameter set: 0.9-2.1 m depth range (previous).
+#
+# Same conventions as production_10-30cm.jl (see its header): defines php, imghp, opthp, rechp, jhp
+# on every process via @everywhere include(...), selected with E2E_PARAMS, e.g.
+#     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_0.9-2.1m.jl cluster_scripts/run_endtoend_opt.sh
+#
+# This is the last 0.9-2.1 m state of scripts/endtoend_opt.jl before production moved to 10-30 cm
+# (commit 70375f8): freq_order = 20, geoms_init_type = "uniform", smoothness_order = Inf,
+# RelativeNoise(0.01), object zlen = 100_000. NOT identical to the last production run at this
+# range (optdata/opt_2026-11-25T11:04:51.016, which used freq_order = 40, monochromatic geoms,
+# smoothness_order = 3.0, RelativeNoise(0.02), object zlen = 7 -- see that folder's params.txt).
+#
+# Choices specific to this set:
+#   - PSF z-range 0.9-2.1 m, object z-range 1.0-2.0 m (one ~10 cm margin inside the PSF range at
+#     each end), z_middle at the object midpoint (1.5 m).
+#   - PSF_zlen = 9: from the psf_zlen convergence studies at this range
+#     (convergence_studies/psf_zlen_2026-11-06T18:16:13.263, ..._2026-11-09T17:57:18.885; those
+#     used freq_order = 40 and smoothness_order = 3.0).
+#   - α_init/β_init = 1e-7/1e-12: convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328
+#     (monochromatic-lens initial geoms at this range).
+
+α_init_default = 1e-7
+β_init_default = 1e-12
+_αβ_override = @isdefined(αβ_init_override) ? αβ_init_override : (nothing, nothing)
+
+php = PhysicsHyperParams(
+    λlb_μm = 8.0,
+    λub_μm = 12.0,
+    freq_order = 20,
+    focal_length_μm = 2.0e4,
+    num_unit_cells = 2048,
+    unit_cell_length_μm = 4.0,
+    pillar_width_lb_μm = 1.8,
+    pillar_width_ub_μm = 2.7,
+    pillar_width_order = 160,
+    pillar_height_μm = 10.0,
+    pillar_material = "Si_no_absorption",
+    substrate_height_μm = 300.0,
+    substrate_material = "Si_no_absorption",
+    nG = 1000
+)
+
+imghp = ImagingHyperParams(
+    objN = 32,
+    imgN = 128,
+    binN = 3,
+    sampleN = 1,
+    PSF_zlb_μm = -2.1e6,
+    PSF_zub_μm = -0.9e6,
+    PSF_zlen = 9,
+    smoothness_order = Inf,
+    object_type = UniformlyRandomObject(Tlb = 136.15, Tub = 450.15, zlb_μm = -2.0e6, zub_μm = -1.0e6, zlen = 100_000, php = php),
+    noise_type = RelativeNoise(0.01),
+    php = php
+)
+
+opthp = OptimizeHyperParams(
+    geoms_init_type = "uniform",
+    maxeval = 1000,        # see production_10-30cm.jl for the timing history behind this value
+    learning_rate = 1e-3,
+    save_every = 25
+)
+
+rechp = ReconstructionHyperParams(
+    object_init_type = "uniform_offset",
+    T_background = 293.15,
+    z_middle_μm = -1.5e6,
+    algorithm = :LD_LBFGS,
+    α_init = something(_αβ_override[1], α_init_default),
+    β_init = something(_αβ_override[2], β_init_default),
+    maxeval = 2000,
+    xtol_rel = 1e-5,        # convergence_studies/xtol_rel_2026-11-18T17:30:44.528
+    ftol_rel = 0.0,
+    ftol_abs = 0.0,
+    php = php
+)
+
+jhp = JobHyperParams(
+    php = php,
+    imghp = imghp,
+    opthp = opthp,
+    rechp = rechp
+)

@@ -12,37 +12,54 @@ println("nworkers = ", nworkers(), "  workers = ", workers())
 println("driver threads = ", Threads.nthreads())
 println("threads per worker = ", [remotecall_fetch(Threads.nthreads, p) for p in workers()])
 
-# Diagnoses the real run's observation that the reconstructed depth map (zmap) converges to
-# z_middle (the regularization target) both at the initial state and at the checkpoint, with β
-# barely moving over 150 training iterations (~1.0e-7 throughout) -- consistent with
-# resolve_initial_α_β (a local, unconstrained, single-starting-point LD_LBFGS search, see
-# src/tune_regularization.jl) getting stuck near its own starting point (α_start=β_start=1e-7)
-# rather than having genuinely explored the landscape.
+# (α, β) grid sweep of the inner reconstruction, to choose α_init/β_init for production: forms one
+# fixed noisy image, then reconstructs it at every (α, β) pair and records the reconstruction error
+# L against the true object. Geoms and the test object/noise are held fixed throughout (only α/β
+# vary), so the PSFs and the noisy image only need to be computed once. Moved out of a notebook for
+# the same reason scripts/test_reconstruction_xtol.jl was: needs real distributed workers.
 #
-# Sweeps a full (α, β) grid against the monochromatic-lens INITIAL geoms only (not the
-# checkpoint's optimized geoms -- "for now", per the planning discussion), holding geoms and the
-# test object/noise fixed throughout (only α/β vary), so gather_PSFs_distributed and the noisy
-# image only need to be computed once. Moved out of a notebook for the same reason
-# scripts/test_reconstruction_xtol.jl was: needs real distributed workers.
+# Two ways to set it up:
+#   - Default: a production parameter-set file (scripts/params/*.jl, chosen with E2E_PARAMS,
+#     default the current 10-30 cm set -- the same file scripts/endtoend_opt.jl loads), with the
+#     *initial* geoms and PSF_scale chosen exactly the way endtoend_opt.jl chooses them
+#     (initialize_geoms, then choose_PSF_scale on the with_tuning_rng reference object). Use this
+#     to tune α/β for a new parameter set before its first production run.
+#   - E2E_SOURCE_RUN_FOLDER set: load php/imghp/opthp/rechp, PSF_scale and the initial geoms from an
+#     existing run folder's checkpoint instead (how the original sweeps, e.g.
+#     convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328, were run against
+#     optdata/opt_2026-11-13T13:07:16.666's monochromatic-lens initial geoms).
 #
 # Uses xtol_rel = 1e-5 (validated in convergence_studies/xtol_rel_2026-11-18T17:30:44.528 to match
-# xtol_rel=0/maxeval=2000's L to 3-4 sig figs at ~3x fewer iterations) rather than the source run's
-# own saved rechp (which predates that change), to keep this 64-reconstruction sweep affordable.
+# xtol_rel=0/maxeval=2000's L to 3-4 sig figs at ~3x fewer iterations), maxeval = 2000.
 #
 # Run via: sbatch cluster_scripts/run_test_reconstruction_alpha_beta.sh
-source_run_folder = get(ENV, "E2E_SOURCE_RUN_FOLDER", "optdata/opt_2026-11-13T13:07:16.666")
-isdir(source_run_folder) || error("E2E_SOURCE_RUN_FOLDER does not exist: $source_run_folder")
+#   e.g. sbatch --export=ALL,E2E_PARAMS=scripts/params/production_0.9-2.1m.jl cluster_scripts/run_test_reconstruction_alpha_beta.sh
+source_run_folder = get(ENV, "E2E_SOURCE_RUN_FOLDER", "")
+if !isempty(source_run_folder)
+    isdir(source_run_folder) || error("E2E_SOURCE_RUN_FOLDER does not exist: $source_run_folder")
+    println("\n--- loading checkpoint from ", source_run_folder, " ---")
+    state = End2EndThermalImg.load_checkpoint_state(source_run_folder)
+    php, imghp, opthp, rechp = state.php, state.imghp, state.opthp, state.rechp
+    PSF_scale = state.PSF_scale
+    geoms_init = End2EndThermalImg.unflatten_square_matrix(state.geoms_init_flat)
+    jhp = JobHyperParams(php = php, imghp = imghp, opthp = opthp, rechp = rechp)
+    for (name, value) in ((:php, php), (:imghp, imghp), (:opthp, opthp), (:rechp, rechp))
+        End2EndThermalImg.broadcast_value(name, value)
+    end
+    params_source = source_run_folder
+else
+    params_file = abspath(get(ENV, "E2E_PARAMS", "scripts/params/production_10-30cm.jl"))
+    isfile(params_file) || error("E2E_PARAMS does not exist: $params_file")
+    println("\n--- loading parameter set ", params_file, " ---")
+    @everywhere include($params_file)
+    PSF_scale = nothing    # chosen below, once the PSF machinery is set up
+    geoms_init = End2EndThermalImg.initialize_geoms(php, opthp; imghp = imghp)
+    params_source = params_file
+end
 
-println("\n--- loading checkpoint from ", source_run_folder, " ---")
-state = End2EndThermalImg.load_checkpoint_state(source_run_folder)
-php, imghp, opthp, rechp = state.php, state.imghp, state.opthp, state.rechp
-PSF_scale = state.PSF_scale
-geoms_init_flat = state.geoms_init_flat
-
-jhp = JobHyperParams(php = php, imghp = imghp, opthp = opthp, rechp = rechp)
-
-for (name, value) in ((:php, php), (:imghp, imghp), (:opthp, opthp), (:rechp, rechp))
-    End2EndThermalImg.broadcast_value(name, value)
+for (label, x) in ((:php, php), (:imghp, imghp), (:opthp, opthp), (:rechp, rechp))
+    End2EndThermalImg.write_param_lines(stdout, label, x)
+    println()
 end
 
 println("\n--- setup ---")
@@ -59,8 +76,21 @@ end
 @time End2EndThermalImg.assign_shard_indices!()
 @time End2EndThermalImg.init_resident_incidents!(freqs, PSF_zcoords, php)
 
-println("\n--- forming noisy image (monochromatic-lens initial geoms, fixed throughout) ---")
-geoms_init = End2EndThermalImg.unflatten_square_matrix(geoms_init_flat)
+# PSF_scale, same procedure as scripts/endtoend_opt.jl: form the with_tuning_rng reference object's
+# image at reference_scale = 1.0, then rescale so mean(image) = 1.0.
+if PSF_scale === nothing
+    println("\n--- choosing PSF_scale (same procedure as endtoend_opt.jl) ---")
+    reference_scale = 1.0
+    End2EndThermalImg.update_geoms_and_fftPSFs!(geoms_init, freqs, php, imghp, reference_scale)
+    object_reference = End2EndThermalImg.with_tuning_rng(php, imghp) do
+        End2EndThermalImg.get_object(imghp)
+    end
+    image_reference = End2EndThermalImg.make_image_from_3D_distributed(object_reference, weights, php, imghp)
+    PSF_scale = End2EndThermalImg.choose_PSF_scale(image_reference, reference_scale; target_mean = 1.0)
+    println("chosen PSF_scale = ", PSF_scale)
+end
+
+println("\n--- forming noisy image (initial geoms, fixed throughout) ---")
 End2EndThermalImg.gather_PSFs_distributed(geoms_init, freqs, php, imghp, PSF_scale, driver_plans_PSF, PSF_zcoords)
 
 # Same deterministic draw reconstruction_initial.png already used (with_tuning_rng(php, imghp),
@@ -91,10 +121,13 @@ jhp_test = JobHyperParams(jhp; rechp = rechp_test)
 
 # Overridable via E2E_ALPHAS/E2E_BETAS (comma-separated), e.g. for a finer/narrower follow-up
 # sweep without duplicating this whole script -- same parsing style as endtoend_opt.jl's
-# E2E_ALPHA_INIT/E2E_BETA_INIT. Defaults to the original 8x8 grid.
+# E2E_ALPHA_INIT/E2E_BETA_INIT. Defaults to an 8x8 grid of powers of ten around the 0.9-2.1 m
+# optimum (α=1e-7, β=1e-12), shifted toward larger β: the 10-30 cm range's depth deviations (in
+# scaled units) are ~10x smaller, so a quadratic depth penalty would need a ~100x larger β for the
+# same strength. (The original sweeps' default was [0, 1e-9, ..., 1e-3] for both.)
 parse_float_list(s) = parse.(Float64, split(s, ","))
-alphas = haskey(ENV, "E2E_ALPHAS") ? parse_float_list(ENV["E2E_ALPHAS"]) : [0.0, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3]
-betas = haskey(ENV, "E2E_BETAS") ? parse_float_list(ENV["E2E_BETAS"]) : [0.0, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3]
+alphas = haskey(ENV, "E2E_ALPHAS") ? parse_float_list(ENV["E2E_ALPHAS"]) : [0.0, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4]
+betas = haskey(ENV, "E2E_BETAS") ? parse_float_list(ENV["E2E_BETAS"]) : [0.0, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10, 1e-9, 1e-8]
 
 println("\n--- running (α, β) sweep: ", length(alphas), " x ", length(betas), " = ", length(alphas) * length(betas), " pairs ---")
 summary_rows = NamedTuple[]
@@ -123,7 +156,7 @@ datetime = now()
 run_folder = joinpath(root, "alpha_beta_sweep_$(datetime)")
 mkdir(run_folder)
 results_file = joinpath(run_folder, "results.jld2")
-@save results_file source_run_folder alphas betas test_object noisy_image summary_rows object_opts php imghp
+@save results_file source_run_folder params_source alphas betas test_object noisy_image summary_rows object_opts php imghp rechp PSF_scale
 
 println("\n=== Done ===")
 println("run_folder   = ", run_folder)
