@@ -63,7 +63,7 @@ parse_αβ_init(s) = s == "auto" ? :auto : parse(Float64, s)
         sampleN = 1,
         PSF_zlb_μm = -3.0e5,
         PSF_zub_μm = -1.0e5,
-        PSF_zlen = 9,
+        PSF_zlen = 17,
         smoothness_order = Inf,
         object_type = UniformlyRandomObject(Tlb = 136.15, Tub = 450.15, zlb_μm = -3.0e5, zub_μm = -1.0e5, zlen = 100_000, php = php),
         noise_type = RelativeNoise(0.01),
