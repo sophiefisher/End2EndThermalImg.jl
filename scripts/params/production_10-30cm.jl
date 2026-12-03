@@ -4,7 +4,7 @@
 #     @everywhere include($(abspath("scripts/params/production_10-30cm.jl")))
 # by scripts/endtoend_opt.jl and scripts/test_reconstruction_alpha_beta.jl (selected there via the
 # E2E_PARAMS env var), so those scripts can't drift apart. Other parameter sets live alongside this
-# file (e.g. production_0.9-2.1m.jl); to change production settings, edit the set in use or add a
+# file (e.g. production_1-2m.jl); to change production settings, edit the set in use or add a
 # new file rather than copying this block into a script.
 #
 # α_init/β_init: α_init_default/β_init_default below, unless the caller defines a global
@@ -18,7 +18,7 @@
 #   - PSF_zlen = 17: convergence_studies/psf_zlen_2026-12-02T18:55:10.809 -- uniform geoms converged
 #     to ~0.1% by 17; random geoms plateau near ~0.8% (not yet understood).
 #   - freq_order = 20; geoms_init_type = "uniform".
-#   - α_init/β_init defaults are carried over from the 0.9-2.1 m set (1e-7/1e-12) as placeholders
+#   - α_init/β_init defaults are carried over from the 1-2 m set (1e-7/1e-12, tuned at 0.9-2.1 m) as placeholders
 #     only -- not yet tuned for this range (scripts/test_reconstruction_alpha_beta.jl sweep pending).
 
 α_init_default = 1e-7

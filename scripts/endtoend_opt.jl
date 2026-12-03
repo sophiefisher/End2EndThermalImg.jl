@@ -20,8 +20,8 @@ println("threads per worker = ", [remotecall_fetch(Threads.nthreads, p) for p in
 # Hyperparameters (php, imghp, opthp, rechp, jhp) live in a parameter-set file under
 # scripts/params/, loaded on every process -- shared with scripts/test_reconstruction_alpha_beta.jl
 # so the two can't drift apart. Pick a set with E2E_PARAMS (default: the current 10-30 cm set),
-# e.g. to rerun the previous 0.9-2.1 m set:
-#   sbatch --export=ALL,E2E_PARAMS=scripts/params/production_0.9-2.1m.jl cluster_scripts/run_endtoend_opt.sh
+# e.g. to rerun the previous 1-2 m set:
+#   sbatch --export=ALL,E2E_PARAMS=scripts/params/production_1-2m.jl cluster_scripts/run_endtoend_opt.sh
 params_file = abspath(get(ENV, "E2E_PARAMS", "scripts/params/production_10-30cm.jl"))
 isfile(params_file) || error("E2E_PARAMS does not exist: $params_file")
 println("params_file = ", params_file)

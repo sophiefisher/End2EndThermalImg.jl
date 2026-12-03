@@ -1,23 +1,27 @@
-# Production hyperparameter set: 0.9-2.1 m depth range (previous).
+# Production hyperparameter set: 1-2 m depth range (previous).
 #
 # Same conventions as production_10-30cm.jl (see its header): defines php, imghp, opthp, rechp, jhp
 # on every process via @everywhere include(...), selected with E2E_PARAMS, e.g.
-#     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_0.9-2.1m.jl cluster_scripts/run_endtoend_opt.sh
+#     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_1-2m.jl cluster_scripts/run_endtoend_opt.sh
 #
-# This is the last 0.9-2.1 m state of scripts/endtoend_opt.jl before production moved to 10-30 cm
-# (commit 70375f8): freq_order = 20, geoms_init_type = "uniform", smoothness_order = Inf,
-# RelativeNoise(0.01), object zlen = 100_000. NOT identical to the last production run at this
-# range (optdata/opt_2026-11-25T11:04:51.016, which used freq_order = 40, monochromatic geoms,
+# Based on the last state of scripts/endtoend_opt.jl before production moved to 10-30 cm (commit
+# 70375f8): freq_order = 20, geoms_init_type = "uniform", smoothness_order = Inf,
+# RelativeNoise(0.01), object zlen = 100_000 -- except that the PSF range was then 0.9-2.1 m
+# (a ~10 cm margin outside the 1-2 m object range at each end) and is now equal to the object
+# range. NOT identical to the last production run at this range either
+# (optdata/opt_2026-11-25T11:04:51.016: PSF 0.9-2.1 m, freq_order = 40, monochromatic geoms,
 # smoothness_order = 3.0, RelativeNoise(0.02), object zlen = 7 -- see that folder's params.txt).
 #
 # Choices specific to this set:
-#   - PSF z-range 0.9-2.1 m, object z-range 1.0-2.0 m (one ~10 cm margin inside the PSF range at
-#     each end), z_middle at the object midpoint (1.5 m).
-#   - PSF_zlen = 9: from the psf_zlen convergence studies at this range
-#     (convergence_studies/psf_zlen_2026-11-06T18:16:13.263, ..._2026-11-09T17:57:18.885; those
-#     used freq_order = 40 and smoothness_order = 3.0).
+#   - PSF and object z-range both 1-2 m, z_middle at the midpoint (1.5 m). No margin: the
+#     reconstruction's zmap bounds are the PSF range, so true depths can now sit right at a bound
+#     (more pixels likely pinned/active; handled correctly by the active-variable treatment).
+#   - PSF_zlen = 9 (PSF spacing 12.5 cm): from the psf_zlen convergence studies over 0.9-2.1 m
+#     (convergence_studies/psf_zlen_2026-11-06T18:16:13.263, ..._2026-11-09T17:57:18.885, spacing
+#     15 cm; those used freq_order = 40 and smoothness_order = 3.0) -- the narrower range only makes
+#     the same PSF_zlen finer.
 #   - α_init/β_init = 1e-7/1e-12: convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328
-#     (monochromatic-lens initial geoms at this range).
+#     (monochromatic-lens initial geoms, PSF range 0.9-2.1 m).
 
 α_init_default = 1e-7
 β_init_default = 1e-12
@@ -45,8 +49,8 @@ imghp = ImagingHyperParams(
     imgN = 128,
     binN = 3,
     sampleN = 1,
-    PSF_zlb_μm = -2.1e6,
-    PSF_zub_μm = -0.9e6,
+    PSF_zlb_μm = -2.0e6,
+    PSF_zub_μm = -1.0e6,
     PSF_zlen = 9,
     smoothness_order = Inf,
     object_type = UniformlyRandomObject(Tlb = 136.15, Tub = 450.15, zlb_μm = -2.0e6, zub_μm = -1.0e6, zlen = 100_000, php = php),

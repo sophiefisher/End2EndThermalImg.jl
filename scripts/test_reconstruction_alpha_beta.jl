@@ -33,7 +33,7 @@ println("threads per worker = ", [remotecall_fetch(Threads.nthreads, p) for p in
 # xtol_rel=0/maxeval=2000's L to 3-4 sig figs at ~3x fewer iterations), maxeval = 2000.
 #
 # Run via: sbatch cluster_scripts/run_test_reconstruction_alpha_beta.sh
-#   e.g. sbatch --export=ALL,E2E_PARAMS=scripts/params/production_0.9-2.1m.jl cluster_scripts/run_test_reconstruction_alpha_beta.sh
+#   e.g. sbatch --export=ALL,E2E_PARAMS=scripts/params/production_1-2m.jl cluster_scripts/run_test_reconstruction_alpha_beta.sh
 source_run_folder = get(ENV, "E2E_SOURCE_RUN_FOLDER", "")
 if !isempty(source_run_folder)
     isdir(source_run_folder) || error("E2E_SOURCE_RUN_FOLDER does not exist: $source_run_folder")
