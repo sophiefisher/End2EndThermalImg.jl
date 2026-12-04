@@ -20,8 +20,12 @@
 #     (convergence_studies/psf_zlen_2026-11-06T18:16:13.263, ..._2026-11-09T17:57:18.885, spacing
 #     15 cm; those used freq_order = 40 and smoothness_order = 3.0) -- the narrower range only makes
 #     the same PSF_zlen finer.
-#   - α_init/β_init = 1e-7/1e-12: convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328
-#     (monochromatic-lens initial geoms, PSF range 0.9-2.1 m).
+#   - α_init/β_init = 1e-7/1e-12: originally from convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328
+#     (monochromatic-lens initial geoms, PSF range 0.9-2.1 m); re-checked for this exact set
+#     (uniform initial geoms, PSF range 1-2 m) in convergence_studies/alpha_beta_sweep_2026-12-03T20:05:20.411:
+#     the lowest L values lie along a β/α ≈ 1e-5 diagonal (best L = 0.1305 at 1e-4/1e-9), and
+#     1e-7/1e-12 sits on it at L = 0.1317 (431 inner iterations). With the uniform lens, L barely
+#     varies (~0.131-0.136 for any reasonable α/β), since the image carries little information.
 
 α_init_default = 1e-7
 β_init_default = 1e-12
