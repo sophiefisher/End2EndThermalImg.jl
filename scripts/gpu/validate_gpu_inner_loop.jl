@@ -84,15 +84,15 @@ println("α = $α  β = $β")
 
 # --- GPU setup ---
 println("\n--- GPU setup ---")
-@time im = E.gpu_imager(fftPSFs, weights, freqs, php, imghp)
+@time gim = E.gpu_imager(fftPSFs, weights, freqs, php, imghp)
 noisy_gpu = CuArray(noisy_image)
 
 # --- 1. image formation ---
 println("\n=== 1. image formation ===")
 img_cpu = E.make_image_from_3D(test_object, fftPSFs, weights, plan_PSF, php, imghp)
-img_gpu = E.gpu_make_image(im, test_object)
+img_gpu = E.gpu_make_image(gim, test_object)
 report("noiseless image", img_gpu, img_cpu)
-report("noisy image", E.gpu_make_noisy_image(im, test_object, test_noise, imghp.noise_type), noisy_image)
+report("noisy image", E.gpu_make_noisy_image(gim, test_object, test_noise, imghp.noise_type), noisy_image)
 
 # --- 2. objective + gradient ---
 println("\n=== 2. objective value + gradient ===")
@@ -108,7 +108,7 @@ end
 for (label, x) in (("initial guess (uniform_offset)", x_init), ("perturbed true object", x_pert))
     println(" at $label:")
     r_cpu = E.Zygote.withgradient(cpu_obj, x)
-    v_gpu, g_gpu = E.gpu_objective_and_gradient(im, x, noisy_gpu, α, β, Tb, zm)
+    v_gpu, g_gpu = E.gpu_objective_and_gradient(gim, x, noisy_gpu, α, β, Tb, zm)
     report("objective value", [v_gpu], [r_cpu.val])
     report("gradient, T block", g_gpu[1:n], r_cpu.grad[1][1:n])
     report("gradient, z block", g_gpu[n+1:end], r_cpu.grad[1][n+1:end])
@@ -127,7 +127,7 @@ end
 idx = E.get_free_and_active_indices(object_opt, imghp)
 println("  active T = $(length(idx.active_T)), active z = $(length(idx.active_z))")
 @time A_cpu = E.build_hessian_operator(test_object, object_opt, fftPSFs, freqs, weights, plans_PSF, test_noise, imghp.noise_type, α, β, php, imghp)
-@time A_gpu = E.gpu_build_hessian_operator(im, test_object, object_opt, test_noise, imghp.noise_type, α, β, php, imghp)
+@time A_gpu = E.gpu_build_hessian_operator(gim, test_object, object_opt, test_noise, imghp.noise_type, α, β, php, imghp)
 N = size(A_cpu, 1)
 Random.seed!(11)
 for trial in 1:3
@@ -149,7 +149,7 @@ function time_avg(f, n)
     t / n
 end
 t_cpu_grad = time_avg(() -> E.Zygote.withgradient(cpu_obj, x_pert), 3)
-t_gpu_grad = time_avg(() -> (E.gpu_objective_and_gradient(im, x_pert, noisy_gpu, α, β, Tb, zm); CUDA.synchronize()), 50)
+t_gpu_grad = time_avg(() -> (E.gpu_objective_and_gradient(gim, x_pert, noisy_gpu, α, β, Tb, zm); CUDA.synchronize()), 50)
 vN = randn(N); Hv = similar(vN)
 t_cpu_hvp = time_avg(() -> mul!(Hv, A_cpu, vN), 3)
 t_gpu_hvp = time_avg(() -> (mul!(Hv, A_gpu, vN); CUDA.synchronize()), 50)
@@ -196,7 +196,7 @@ n_traj = 30
 rechp_short = with_maxeval(rechp, n_traj)
 jhp_short = JobHyperParams(php = php, imghp = imghp, opthp = opthp, rechp = rechp_short)
 t_cpu_short = @elapsed r_cpu_short = cpu_reconstruct(noisy_image, α, β, rechp_short)
-t_gpu_short = @elapsed r_gpu_short = E.gpu_reconstruct_Tmap_and_zmap(im, noisy_image, α, β, jhp_short; objective_scale = :auto)
+t_gpu_short = @elapsed r_gpu_short = E.gpu_reconstruct_Tmap_and_zmap(gim, noisy_image, α, β, jhp_short; objective_scale = :auto)
 println(" first $n_traj LD_LBFGS evaluations (objective trajectories):")
 for k in (1, 2, 5, 10, 20, n_traj)
     k <= min(length(r_cpu_short.objective_history), length(r_gpu_short.objective_history)) || continue
@@ -208,7 +208,7 @@ report("object after $n_traj evals, zmap", r_gpu_short.object_opt.zmap, r_cpu_sh
 @printf("  wall-clock for %d evals: CPU serial %.1f s, GPU %.2f s\n", n_traj, t_cpu_short, t_gpu_short)
 
 println("\n full GPU reconstruction (maxeval = $(rechp.maxeval), xtol_rel = $(rechp.xtol_rel)):")
-t_gpu_full = @elapsed r_gpu_full = E.gpu_reconstruct_Tmap_and_zmap(im, noisy_image, α, β, jhp; objective_scale = :auto)
+t_gpu_full = @elapsed r_gpu_full = E.gpu_reconstruct_Tmap_and_zmap(gim, noisy_image, α, β, jhp; objective_scale = :auto)
 L_gpu = E.L_reconstruction_error(test_object, r_gpu_full.object_opt)
 @printf("  GPU: %s after %d evals, L = %.6f, %.1f s (%.4f s/eval)\n", r_gpu_full.return_value,
         length(r_gpu_full.objective_history), L_gpu, t_gpu_full, t_gpu_full / length(r_gpu_full.objective_history))
@@ -225,7 +225,7 @@ idx_rec = E.get_free_and_active_indices(object_opt_rec, imghp)
 b = [vec(2 .* (test_object.Tmap .- object_opt_rec.Tmap) ./ sum(abs2, test_object.Tmap))[idx_rec.free_T];
      vec(2 .* (test_object.zmap .- object_opt_rec.zmap) ./ sum(abs2, test_object.zmap))[idx_rec.free_z]]
 A_cpu_rec = E.build_hessian_operator(test_object, object_opt_rec, fftPSFs, freqs, weights, plans_PSF, test_noise, imghp.noise_type, α, β, php, imghp)
-A_gpu_rec = E.gpu_build_hessian_operator(im, test_object, object_opt_rec, test_noise, imghp.noise_type, α, β, php, imghp)
+A_gpu_rec = E.gpu_build_hessian_operator(gim, test_object, object_opt_rec, test_noise, imghp.noise_type, α, β, php, imghp)
 k_iters = 20
 Λ_cpu_k, _ = E.IterativeSolvers.minres!(zeros(length(b)), A_cpu_rec, b; maxiter = k_iters, log = true)
 Λ_gpu_k, _ = E.IterativeSolvers.minres!(zeros(length(b)), A_gpu_rec, b; maxiter = k_iters, log = true)
