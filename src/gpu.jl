@@ -326,3 +326,107 @@ function gpu_build_hessian_operator(im::GPUImager, object, object_opt, noise, no
 
     LinearMaps.LinearMap{Float64}(hessian_vector_product_gpu!, N; ismutating = true, issymmetric = true)
 end
+
+# --- full outer iteration on one GPU node (single process, no Distributed) ---
+#
+# The PSF computation and the outer geoms gradient stay on the CPU (this process's threads, via the
+# existing threaded get_fftPSFs / Λ_dot_dFdo rrule); the inner reconstruction, the Hessian, and the
+# minres! adjoint solve run on the GPU. `cpu` bundles the CPU-side resident state:
+#   (; freqs, weights, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF)
+# (incidents = get_incident_fields(freqs, PSF_zcoords, php), plans from get_fft_plans).
+
+# One outer iteration's forward + backward pass at `geoms` for a given (object, noise) draw: same
+# steps, in the same order, as one pass of train_outer_optimization_distributed's loop body
+# (src/optimize.jl). Returns the outer gradient [vec(∇geoms); dL/dα; dL/dβ] (or `nothing` if every
+# pixel is pinned -- see that loop's N_adjoint == 0 branch), the loss, and a per-step timing
+# breakdown in seconds.
+function gpu_outer_iteration(gim::GPUImager, geoms, object, noise, α, β, cpu, jhp::JobHyperParams, PSF_scale)
+    @unpack php, imghp, rechp = jhp
+    @unpack freqs, weights, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF = cpu
+
+    t_PSFs = @elapsed fftPSFs = get_fftPSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f, plans_PSF, php, imghp, PSF_scale)
+    t_upload = @elapsed (gpu_update_fftPSFs!(gim, fftPSFs); gim.fftK isa CuArray && CUDA.synchronize())
+    t_image = @elapsed noisy_image = gpu_make_noisy_image(gim, object, noise, imghp.noise_type)
+    t_reconstruct = @elapsed result = gpu_reconstruct_Tmap_and_zmap(gim, noisy_image, α, β, jhp; objective_scale = :auto)
+    object_opt = result.object_opt
+
+    idx = get_free_and_active_indices(object_opt, imghp)
+    free_T, free_z = idx.free_T, idx.free_z
+    N_adjoint = length(free_T) + length(free_z)
+
+    grad = nothing
+    minres_hist = nothing
+    t_hessian = t_minres = t_outer_grad = 0.0
+    if N_adjoint > 0
+        b_T = vec(2 .* (object.Tmap .- object_opt.Tmap) ./ sum(abs2, object.Tmap))[free_T]
+        b_z = vec(2 .* (object.zmap .- object_opt.zmap) ./ sum(abs2, object.zmap))[free_z]
+        b = [b_T; b_z]
+        t_hessian = @elapsed A = gpu_build_hessian_operator(gim, object, object_opt, noise, imghp.noise_type, α, β, php, imghp)
+        t_minres = @elapsed (Λ, minres_hist) = IterativeSolvers.minres!(zeros(N_adjoint), A, b; log = true)
+        t_outer_grad = @elapsed grad = outer_gradient(Λ, object, object_opt, geoms, fftPSFs, freqs, incidents, surrogates, n2f_kernels,
+                                                      plans_n2f, plans_PSF, weights, noise, imghp.noise_type, rechp, php, imghp, PSF_scale)
+    end
+
+    L = L_reconstruction_error(object, object_opt)
+    timings = (; t_PSFs, t_upload, t_image, t_reconstruct, t_hessian, t_minres, t_outer_grad)
+    (; grad, L, result, object_opt, minres_hist, n_active_T = length(idx.active_T), n_active_z = length(idx.active_z), timings)
+end
+
+# Single-GPU-node analogue of train_outer_optimization_distributed (src/optimize.jl): identical
+# Adam/log-space α/β update, projection, history fields, and checkpointing (save_optimization_state),
+# with each iteration's forward + backward pass done by gpu_outer_iteration. The history additionally
+# records the per-step timing breakdown (t_PSFs, t_reconstruct, t_minres, t_outer_grad, ...).
+function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, cpu, jhp::JobHyperParams, PSF_scale;
+    run_folder = nothing, datetime = now(), verbose = true)
+    @unpack php, imghp, opthp, rechp = jhp
+
+    model = (; geoms = copy(geoms), logα = [log(α)], logβ = [log(β)])
+    tree = Optimisers.setup(Optimisers.Adam(opthp.learning_rate), model)
+    history = NamedTuple[]
+
+    for iteration in 1:opthp.maxeval
+        local out, α_cur, β_cur
+        iteration_time = @elapsed begin
+            object = get_object(imghp)
+            noise = generate_noise(imghp)
+            α_cur = exp(model.logα[1])
+            β_cur = exp(model.logβ[1])
+
+            out = gpu_outer_iteration(gim, model.geoms, object, noise, α_cur, β_cur, cpu, jhp, PSF_scale)
+
+            if out.grad === nothing
+                @warn "Every T and z pixel pinned at its bound on iteration $iteration -- skipping this iteration's update (geoms/α/β left unchanged)"
+            else
+                dL_dα, dL_dβ = out.grad[end - 1], out.grad[end]
+                grads = (; geoms = reshape(out.grad[1:end - 2], size(model.geoms)), logα = [dL_dα * α_cur], logβ = [dL_dβ * β_cur])
+                tree, model = Optimisers.update!(tree, model, grads)
+                clamp!(model.geoms, php.pillar_width_lb, php.pillar_width_ub)
+            end
+        end
+
+        entry = (;
+            iteration,
+            L = out.L,
+            α = α_cur,
+            β = β_cur,
+            iteration_time,
+            reconstruction_return_value = out.result.return_value,
+            reconstruction_iterations = length(out.result.objective_history),
+            minres_converged = out.minres_hist === nothing ? missing : out.minres_hist.isconverged,
+            minres_iterations = out.minres_hist === nothing ? missing : out.minres_hist.iters,
+            n_active_T = out.n_active_T,
+            n_active_z = out.n_active_z,
+            out.timings...
+        )
+        push!(history, entry)
+        verbose && @info "Iteration $iteration" entry.L entry.α entry.β entry.iteration_time entry.reconstruction_return_value entry.reconstruction_iterations entry.minres_converged entry.minres_iterations entry.n_active_T entry.n_active_z out.timings
+
+        if run_folder !== nothing && (iteration % opthp.save_every == 0 || iteration == opthp.maxeval)
+            save_optimization_state(run_folder, php, imghp, opthp, rechp, PSF_scale, vec(geoms),
+                                     model.geoms, exp(model.logα[1]), exp(model.logβ[1]), history, datetime)
+            verbose && @info "Checkpointed at iteration $iteration" run_folder
+        end
+    end
+
+    (; geoms = model.geoms, α = exp(model.logα[1]), β = exp(model.logβ[1]), history)
+end

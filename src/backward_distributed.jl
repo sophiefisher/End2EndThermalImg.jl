@@ -200,16 +200,7 @@ function outer_gradient_distributed(Λ, object, object_opt, geoms, fftPSFs_preco
         geoms
     )[1]
 
-    @unpack T_background, z_middle = rechp
-    idx = get_free_and_active_indices(object_opt, imghp)
-    free_T, free_z = idx.free_T, idx.free_z
-
-    Λ_T = Λ[1:length(free_T)]
-    Λ_z = Λ[length(free_T) + 1:end]
-
-    dL_dα = 2 * dot(Λ_T, vec(object_opt.Tmap .- T_background)[free_T])
-    dL_dβ = 2 * dot(Λ_z, vec(object_opt.zmap .- z_middle)[free_z])
-
+    dL_dα, dL_dβ = regularization_weight_gradient(Λ, object_opt, rechp, imghp)
     return [vec(∇geoms); dL_dα; dL_dβ]
 end
 

@@ -211,6 +211,36 @@ function get_free_and_active_indices(object_opt, imghp)
     (; free_T, free_z, active_T, active_z)
 end
 
+# dL/dα and dL/dβ from the adjoint state Λ: the inner objective's only α/β dependence is
+# α*sum((Tmap - T_background)^2) + β*sum((zmap - z_middle)^2), so the mixed partials w.r.t.
+# (object_opt, α) and (object_opt, β) are 2*(T_opt - T_background) and 2*(z_opt - z_middle),
+# restricted to the free pixels Λ_T/Λ_z live on (see outer_gradient_distributed's comment,
+# backward_distributed.jl). Shared by outer_gradient and outer_gradient_distributed.
+function regularization_weight_gradient(Λ, object_opt, rechp, imghp)
+    @unpack T_background, z_middle = rechp
+    idx = get_free_and_active_indices(object_opt, imghp)
+    free_T, free_z = idx.free_T, idx.free_z
+    Λ_T = Λ[1:length(free_T)]
+    Λ_z = Λ[length(free_T) + 1:end]
+    dL_dα = 2 * dot(Λ_T, vec(object_opt.Tmap .- T_background)[free_T])
+    dL_dβ = 2 * dot(Λ_z, vec(object_opt.zmap .- z_middle)[free_z])
+    dL_dα, dL_dβ
+end
+
+# Single-process analogue of outer_gradient_distributed (backward_distributed.jl): full gradient of
+# the outer objective w.r.t. [geoms; α; β], with the geoms block from Zygote through Λ_dot_dFdo
+# (whose get_fftPSFs_from_precomputed rrule threads the per-(freq, z) PSF gradients over @threads
+# on this one process) instead of the worker-sharded version. Used by the single-GPU-node pipeline
+# (src/gpu.jl), where there are no Distributed workers.
+function outer_gradient(Λ, object, object_opt, geoms, fftPSFs_precomputed, freqs, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF, weights, noise, noise_type::AbstractNoiseType, rechp, php, imghp, PSF_scale)
+    ∇geoms = Zygote.gradient(
+        g -> Λ_dot_dFdo(Λ, object, object_opt, g, fftPSFs_precomputed, freqs, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF, weights, noise, noise_type, php, imghp, PSF_scale),
+        geoms
+    )[1]
+    dL_dα, dL_dβ = regularization_weight_gradient(Λ, object_opt, rechp, imghp)
+    return [vec(∇geoms); dL_dα; dL_dβ]
+end
+
 # Builds a matrix-free LinearMaps.LinearMap for the Hessian of the inner reconstruction
 # objective w.r.t. the active object variables (Tmap/zmap pixels), evaluated at object_opt -- the
 # same active-variable space that Λ lives in in Λ_dot_dFdo/Λ_dot_dFdo_distributed (Λ_T has length
