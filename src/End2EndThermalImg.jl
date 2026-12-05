@@ -87,5 +87,6 @@ module End2EndThermalImg
     # (CUDA.functional() is just false). To be turned into an optional package extension before
     # any merge into dev, so CPU-only use never needs CUDA.jl.
     include("gpu.jl")
+    include("gpu_psf.jl")
 
 end

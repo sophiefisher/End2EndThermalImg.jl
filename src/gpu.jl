@@ -329,23 +329,23 @@ end
 
 # --- full outer iteration on one GPU node (single process, no Distributed) ---
 #
-# The PSF computation and the outer geoms gradient stay on the CPU (this process's threads, via the
-# existing threaded get_fftPSFs / Λ_dot_dFdo rrule); the inner reconstruction, the Hessian, and the
-# minres! adjoint solve run on the GPU. `cpu` bundles the CPU-side resident state:
-#   (; freqs, weights, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF)
-# (incidents = get_incident_fields(freqs, PSF_zcoords, php), plans from get_fft_plans).
+# The inner reconstruction, the Hessian, and the minres! adjoint solve always run on the GPU. The PSF
+# computation and the outer geoms gradient run on whichever `psf` backend is passed:
+#   - a GPUPSFModel (src/gpu_psf.jl): also on the GPU, with a hand-derived adjoint (no Zygote).
+#   - a NamedTuple (; freqs, weights, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF): on
+#     this process's CPU threads, via the existing threaded get_fftPSFs / Zygote through Λ_dot_dFdo
+#     (incidents = get_incident_fields(freqs, PSF_zcoords, php), plans from get_fft_plans). Kept as
+#     the reference / fallback path.
 
 # One outer iteration's forward + backward pass at `geoms` for a given (object, noise) draw: same
 # steps, in the same order, as one pass of train_outer_optimization_distributed's loop body
 # (src/optimize.jl). Returns the outer gradient [vec(∇geoms); dL/dα; dL/dβ] (or `nothing` if every
 # pixel is pinned -- see that loop's N_adjoint == 0 branch), the loss, and a per-step timing
 # breakdown in seconds.
-function gpu_outer_iteration(gim::GPUImager, geoms, object, noise, α, β, cpu, jhp::JobHyperParams, PSF_scale)
+function gpu_outer_iteration(gim::GPUImager, geoms, object, noise, α, β, psf, jhp::JobHyperParams, PSF_scale)
     @unpack php, imghp, rechp = jhp
-    @unpack freqs, weights, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF = cpu
 
-    t_PSFs = @elapsed fftPSFs = get_fftPSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f, plans_PSF, php, imghp, PSF_scale)
-    t_upload = @elapsed (gpu_update_fftPSFs!(gim, fftPSFs); gim.fftK isa CuArray && CUDA.synchronize())
+    t_PSFs = @elapsed (psf_state = _psf_forward!(psf, gim, geoms, php, imghp, PSF_scale); _gpu_sync(gim))
     t_image = @elapsed noisy_image = gpu_make_noisy_image(gim, object, noise, imghp.noise_type)
     t_reconstruct = @elapsed result = gpu_reconstruct_Tmap_and_zmap(gim, noisy_image, α, β, jhp; objective_scale = :auto)
     object_opt = result.object_opt
@@ -363,20 +363,37 @@ function gpu_outer_iteration(gim::GPUImager, geoms, object, noise, α, β, cpu, 
         b = [b_T; b_z]
         t_hessian = @elapsed A = gpu_build_hessian_operator(gim, object, object_opt, noise, imghp.noise_type, α, β, php, imghp)
         t_minres = @elapsed (Λ, minres_hist) = IterativeSolvers.minres!(zeros(N_adjoint), A, b; log = true)
-        t_outer_grad = @elapsed grad = outer_gradient(Λ, object, object_opt, geoms, fftPSFs, freqs, incidents, surrogates, n2f_kernels,
-                                                      plans_n2f, plans_PSF, weights, noise, imghp.noise_type, rechp, php, imghp, PSF_scale)
+        t_outer_grad = @elapsed grad = _psf_outer_gradient(psf, psf_state, gim, Λ, object, object_opt, geoms, noise, jhp, PSF_scale)
     end
 
     L = L_reconstruction_error(object, object_opt)
-    timings = (; t_PSFs, t_upload, t_image, t_reconstruct, t_hessian, t_minres, t_outer_grad)
+    timings = (; t_PSFs, t_image, t_reconstruct, t_hessian, t_minres, t_outer_grad)
     (; grad, L, result, object_opt, minres_hist, n_active_T = length(idx.active_T), n_active_z = length(idx.active_z), timings)
+end
+
+_gpu_sync(gim::GPUImager) = (gim.fftK isa CuArray && CUDA.synchronize(); nothing)
+
+# CPU-thread PSF backend (see the header above); the GPUPSFModel methods are in src/gpu_psf.jl.
+function _psf_forward!(cpu::NamedTuple, gim::GPUImager, geoms, php, imghp, PSF_scale)
+    @unpack freqs, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF = cpu
+    fftPSFs = get_fftPSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f, plans_PSF, php, imghp, PSF_scale)
+    gpu_update_fftPSFs!(gim, fftPSFs)
+    fftPSFs
+end
+
+function _psf_outer_gradient(cpu::NamedTuple, fftPSFs, gim::GPUImager, Λ, object, object_opt, geoms, noise, jhp::JobHyperParams, PSF_scale)
+    @unpack php, imghp, rechp = jhp
+    @unpack freqs, weights, incidents, surrogates, n2f_kernels, plans_n2f, plans_PSF = cpu
+    outer_gradient(Λ, object, object_opt, geoms, fftPSFs, freqs, incidents, surrogates, n2f_kernels,
+                   plans_n2f, plans_PSF, weights, noise, imghp.noise_type, rechp, php, imghp, PSF_scale)
 end
 
 # Single-GPU-node analogue of train_outer_optimization_distributed (src/optimize.jl): identical
 # Adam/log-space α/β update, projection, history fields, and checkpointing (save_optimization_state),
 # with each iteration's forward + backward pass done by gpu_outer_iteration. The history additionally
-# records the per-step timing breakdown (t_PSFs, t_reconstruct, t_minres, t_outer_grad, ...).
-function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, cpu, jhp::JobHyperParams, PSF_scale;
+# records the per-step timing breakdown (t_PSFs, t_reconstruct, t_minres, t_outer_grad, ...). `psf`:
+# either PSF backend (see gpu_outer_iteration's header).
+function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, psf, jhp::JobHyperParams, PSF_scale;
     run_folder = nothing, datetime = now(), verbose = true)
     @unpack php, imghp, opthp, rechp = jhp
 
@@ -392,7 +409,7 @@ function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, cpu, jhp::J
             α_cur = exp(model.logα[1])
             β_cur = exp(model.logβ[1])
 
-            out = gpu_outer_iteration(gim, model.geoms, object, noise, α_cur, β_cur, cpu, jhp, PSF_scale)
+            out = gpu_outer_iteration(gim, model.geoms, object, noise, α_cur, β_cur, psf, jhp, PSF_scale)
 
             if out.grad === nothing
                 @warn "Every T and z pixel pinned at its bound on iteration $iteration -- skipping this iteration's update (geoms/α/β left unchanged)"
