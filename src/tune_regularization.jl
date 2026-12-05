@@ -98,7 +98,9 @@ function resolve_initial_α_β(rechp, geoms, freqs, weights, driver_plans_PSF, P
     end
 
     update_geoms_and_fftPSFs!(geoms, freqs, jhp.php, imghp, PSF_scale)
-    object, noise = with_tuning_rng(jhp.php, imghp) do
+    # tag "tune": independent of the untagged test object/noise used for the initial/final
+    # reconstruction plots (see with_tuning_rng, src/prepare.jl)
+    object, noise = with_tuning_rng(jhp.php, imghp, "tune") do
         (get_object(imghp), generate_noise(imghp))
     end
     history = NamedTuple[]
@@ -158,10 +160,14 @@ end
 # is a per-job archival copy (with plots) of whichever result, fresh or cached, actually got used;
 # this is the lookup table deciding whether a fresh sweep is needed at all.
 #
-# Requires seed_tuning_rng! (src/prepare.jl) to be called before every random draw this result
-# depends on (resolve_initial_α_β's own object/noise draw, and PSF_scale's reference-object draw in
-# scripts/endtoend_opt.jl) -- otherwise two runs with identical php/imghp/rechp/opthp would still
-# resolve against different random realizations, and this cache would rarely hit in practice.
+# A cached result is only valid for a job if that job tunes against the same random realization
+# and the same PSF_scale: resolve_initial_α_β's object/noise draw is seeded (with_tuning_rng, tag
+# "tune", src/prepare.jl), and PSF_scale comes from a seeded reference-object draw
+# (scripts/endtoend_opt.jl), both reproducible from the hyperparameter values alone. As a
+# safeguard, the PSF_scale a result was tuned at is also saved and must match (to
+# PSF_SCALE_MATCH_RTOL) for a cache hit -- so a change in how PSF_scale is chosen (or the starting
+# geoms behind it) can't silently reuse α/β tuned at a different image scale. Results saved before
+# PSF_scale was recorded never match.
 function ensure_tune_regularization_folder()
     root = "tune_regularization"
     isdir(root) || mkdir(root)
@@ -188,17 +194,22 @@ const TUNE_REGULARIZATION_RECHP_FIELDS = (
 )
 const TUNE_REGULARIZATION_OPTHP_FIELDS = (:geoms_init_type, :geoms_init_path)
 
+# PSF_scale is recomputed (not loaded) by each job, so allow for roundoff-level differences (e.g.
+# a different thread count or the distributed vs. single-process image formation).
+const PSF_SCALE_MATCH_RTOL = 1e-8
+
 # Scans tune_regularization/ most-recent-first (mirrors find_matching_monochromatic_design),
-# returning the first subfolder whose saved php/imghp/rechp/opthp match on the relevant fields, or
-# nothing if none do.
-function find_matching_tune_regularization(php, imghp, rechp, opthp)
+# returning the first subfolder whose saved php/imghp/rechp/opthp match on the relevant fields and
+# whose saved PSF_scale matches this job's, or nothing if none do.
+function find_matching_tune_regularization(php, imghp, rechp, opthp, PSF_scale)
     root = ensure_tune_regularization_folder()
     for run_name in sort(readdir(root); rev = true)
         results_file = joinpath(root, run_name, "results.jld2")
         isfile(results_file) || continue
         saved = JLD2.load(results_file)
-        all(haskey(saved, k) for k in ("php", "imghp", "rechp", "opthp")) || continue
-        if fields_match(php, saved["php"], TUNE_REGULARIZATION_PHP_FIELDS) &&
+        all(haskey(saved, k) for k in ("php", "imghp", "rechp", "opthp", "PSF_scale")) || continue
+        if isapprox(saved["PSF_scale"], PSF_scale; rtol = PSF_SCALE_MATCH_RTOL) &&
+           fields_match(php, saved["php"], TUNE_REGULARIZATION_PHP_FIELDS) &&
            fields_match(imghp, saved["imghp"], TUNE_REGULARIZATION_IMGHP_FIELDS) &&
            fields_match(rechp, saved["rechp"], TUNE_REGULARIZATION_RECHP_FIELDS) &&
            fields_match(opthp, saved["opthp"], TUNE_REGULARIZATION_OPTHP_FIELDS)
@@ -208,13 +219,13 @@ function find_matching_tune_regularization(php, imghp, rechp, opthp)
     nothing
 end
 
-function save_tune_regularization_cache(php, imghp, rechp, opthp, tune_out)
+function save_tune_regularization_cache(php, imghp, rechp, opthp, PSF_scale, tune_out)
     root = ensure_tune_regularization_folder()
     run_folder = joinpath(root, "resolved_$(now())")
     mkdir(run_folder)
     results_file = joinpath(run_folder, "results.jld2")
     @unpack α, β, history, return_value, object, noise, object_opt, n_active_T, n_active_z = tune_out
-    @save results_file php imghp rechp opthp α β history return_value object noise object_opt n_active_T n_active_z
+    @save results_file php imghp rechp opthp PSF_scale α β history return_value object noise object_opt n_active_T n_active_z
     run_folder
 end
 
@@ -229,7 +240,7 @@ end
 # content looks the same either way).
 function find_or_resolve_initial_α_β(opthp, rechp, geoms, freqs, weights, driver_plans_PSF, PSF_zcoords, jhp::JobHyperParams, PSF_scale; kwargs...)
     @unpack php, imghp = jhp
-    match = find_matching_tune_regularization(php, imghp, rechp, opthp)
+    match = find_matching_tune_regularization(php, imghp, rechp, opthp, PSF_scale)
     if match !== nothing
         @info "Reusing existing tune_regularization result" run_folder=match
         saved = JLD2.load(joinpath(match, "results.jld2"))
@@ -240,7 +251,7 @@ function find_or_resolve_initial_α_β(opthp, rechp, geoms, freqs, weights, driv
     end
     @info "No matching tune_regularization result found; resolving a new one"
     tune_out = resolve_initial_α_β(rechp, geoms, freqs, weights, driver_plans_PSF, PSF_zcoords, jhp, PSF_scale; kwargs...)
-    save_tune_regularization_cache(php, imghp, rechp, opthp, tune_out)
+    save_tune_regularization_cache(php, imghp, rechp, opthp, PSF_scale, tune_out)
     (; tune_out..., cache_hit = false, cache_source = nothing)
 end
 

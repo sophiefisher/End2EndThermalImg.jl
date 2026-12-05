@@ -39,7 +39,7 @@ end
 # the full (freq, z) grid. surrogates/n2f_kernels/plans_n2f/plans_PSF are reached via `Main.`,
 # same reason as recompute_fftPSFs_shard! above (this file's own module-vs-Main note): they're
 # resident globals set up by the calling script's @everywhere setup, in Main, not this module.
-function Δgeoms_at_pair(iF, iZ, geoms, ΔfftPSFs, freqs, php, imghp, tid, PSF_scale)
+function Δgeoms_at_pair(iF, iZ, geoms, ΔfftPSFs, freqs, php, imghp, c, PSF_scale)
     # surrogates/n2f_kernels/plans_n2f/plans_PSF are pulled into local variables *before*
     # entering the closure below, rather than referenced as `Main.x` directly inside it.
     # `Main.x` is a cross-module property access, which lowers to an actual
@@ -55,8 +55,8 @@ function Δgeoms_at_pair(iF, iZ, geoms, ΔfftPSFs, freqs, php, imghp, tid, PSF_s
     # closure then only captures already-resolved local values.
     surrogate = Main.surrogates[iF]
     n2f_k = Main.n2f_kernels[iF]
-    plan_n2f = Main.plans_n2f[tid]
-    plan_PSF = Main.plans_PSF[tid]
+    plan_n2f = Main.plans_n2f[c]    # c: chunk index (foreach_chunk, forward.jl), not threadid()
+    plan_PSF = Main.plans_PSF[c]
     # incident/Δy hoisted out of the closure too, for the same reason as surrogate/n2f_k/plan_n2f/
     # plan_PSF above: leaving a Dict/array getindex inside the closure Zygote differentiates gives
     # it one more (unnecessary, geoms-independent) expression to build a pullback for, and this
@@ -76,14 +76,13 @@ function Δgeoms_at_pair(iF, iZ, geoms, ΔfftPSFs, freqs, php, imghp, tid, PSF_s
 end
 
 function Δgeoms_shard(geoms, ΔfftPSFs, freqs, php, imghp, PSF_scale)
-    Δgeoms_per_thread = [zeros(size(geoms)) for _ in 1:nthreads()]
-    @threads for i in eachindex(_shard_grid_inds)
-        idx = _shard_grid_inds[i]
-        iF, iZ = Tuple(idx)
-        tid = threadid()
-        Δgeoms_per_thread[tid] .+= Δgeoms_at_pair(iF, iZ, geoms, ΔfftPSFs, freqs, php, imghp, tid, PSF_scale)
+    nchunks = min(length(Main.plans_n2f), length(Main.plans_PSF))
+    Δgeoms_per_chunk = [zeros(size(geoms)) for _ in 1:nchunks]
+    foreach_chunk(length(_shard_grid_inds), nchunks) do i, c
+        iF, iZ = Tuple(_shard_grid_inds[i])
+        Δgeoms_per_chunk[c] .+= Δgeoms_at_pair(iF, iZ, geoms, ΔfftPSFs, freqs, php, imghp, c, PSF_scale)
     end
-    sum(Δgeoms_per_thread)
+    sum(Δgeoms_per_chunk)
 end
 
 # driver-only: dispatches Δgeoms_shard to every worker and reduces (sums) the partial results.

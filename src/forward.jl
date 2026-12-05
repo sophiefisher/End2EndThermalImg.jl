@@ -42,6 +42,25 @@ end =#
 # compilation quirk specific to nthreads() resolved from within a method reached this way. Querying
 # nthreads() at the call site (reliable) and passing it in here sidesteps the whole issue; ordinary
 # (single-process) callers can keep omitting it.
+# Runs body(i, c) for i in 1:n, split into at most nchunks contiguous chunks with one task per
+# chunk; c (in 1:nchunks) identifies the chunk, for indexing per-chunk resources (FFTW plans,
+# gradient accumulators). Replaces the `@threads for ...; tid = threadid()` pattern: with Julia's
+# default :dynamic scheduling a task can migrate to another thread mid-iteration (job 6394299
+# measured ~185 of 189 (freq, z) pairs migrating per get_fftPSFs call), so threadid() is not a
+# safe index for per-thread state -- two tasks could share a plan or race on the same accumulator.
+# (That test found no wrong results, but nothing guaranteed it.) A chunk is owned by exactly one
+# task, so per-chunk state is never shared. Same contiguous split as @threads.
+function foreach_chunk(body, n::Integer, nchunks::Integer)
+    n == 0 && return nothing
+    chunks = collect(Iterators.partition(1:n, cld(n, max(nchunks, 1))))
+    @sync for (c, r) in enumerate(chunks)
+        Threads.@spawn for i in r
+            body(i, c)
+        end
+    end
+    nothing
+end
+
 function get_fft_plans(php::PhysicsHyperParams, imghp::ImagingHyperParams; n::Integer = nthreads())
     n2f_size = get_n2f_size(php, imghp)
     PSF_size = imghp.objN + imghp.imgN
@@ -165,8 +184,8 @@ end
 function get_n2f_kernels(freqs, plans_n2f, php::PhysicsHyperParams, imghp::ImagingHyperParams)
     n2f_kernels = Vector{Matrix{ComplexF64}}(undef, length(freqs))
 
-    @threads for iF in eachindex(freqs)
-        n2f_kernels[iF] = get_n2f_kernel(freqs[iF], plans_n2f[threadid()], php, imghp)
+    foreach_chunk(length(freqs), length(plans_n2f)) do iF, c
+        n2f_kernels[iF] = get_n2f_kernel(freqs[iF], plans_n2f[c], php, imghp)
     end
     n2f_kernels
 end
@@ -233,8 +252,7 @@ function get_PSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f,
     PSFs = Matrix{Matrix{Float64}}(undef, nF, PSF_zlen)
     inds = CartesianIndices((1:nF, 1:PSF_zlen))
 
-    @threads for idx in eachindex(inds)
-        tid = threadid()
+    foreach_chunk(length(inds), length(plans_n2f)) do idx, c
         I = inds[idx]
         iF, iZ = I[1], I[2]
 
@@ -244,7 +262,7 @@ function get_PSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f,
             surrogates[iF],
             geoms,
             n2f_kernels[iF],
-            plans_n2f[tid],
+            plans_n2f[c],
             php,
             imghp,
             PSF_scale
@@ -273,8 +291,7 @@ function get_fftPSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f
     fftPSFs = Matrix{Matrix{ComplexF64}}(undef, nF, PSF_zlen)
     inds = CartesianIndices((1:nF, 1:PSF_zlen))
 
-    @threads for idx in eachindex(inds)
-        tid = threadid()
+    foreach_chunk(length(inds), min(length(plans_n2f), length(plans_PSF))) do idx, c
         I = inds[idx]
         iF, iZ = I[1], I[2]
 
@@ -284,11 +301,11 @@ function get_fftPSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f
             surrogates[iF],
             geoms,
             n2f_kernels[iF],
-            plans_n2f[tid],
+            plans_n2f[c],
             php,
             imghp,
             PSF_scale
-        ), plans_PSF[tid])
+        ), plans_PSF[c])
     end
     return fftPSFs
 end
