@@ -35,6 +35,11 @@ backend = get(ENV, "E2E_PSF_BACKEND", "gpu")
 validate = get(ENV, "E2E_VALIDATE", "1") == "1"
 println("PSF backend = ", backend, "   validate = ", validate)
 relerr(a, b) = norm(a .- b) / norm(b)
+gpu_mem() = try
+    @printf("GPU memory in use: %.2f GiB of %.2f GiB\n", (CUDA.total_memory() - CUDA.free_memory()) / 2^30, CUDA.total_memory() / 2^30)
+catch err
+    println("(GPU memory query failed: ", err, ")")
+end
 
 # --- setup ---
 println("\n--- setup ---")
@@ -65,7 +70,7 @@ PSF_scale = E.choose_PSF_scale(E.gpu_make_image(gim, object_reference), 1.0; tar
 println("PSF_scale = ", PSF_scale)
 pm1 = nothing; GC.gc(); CUDA.reclaim()
 @time pm = E.gpu_psf_model(surrogates, n2f_kernels, freqs, php, imghp, PSF_scale)
-CUDA.memory_status(); println()
+gpu_mem()
 
 α, β = rechp.α_init, rechp.β_init
 println("α = $α  β = $β")
@@ -73,6 +78,24 @@ println("α = $α  β = $β")
 # --- 0. validation against the CPU / Zygote code ---
 if validate
     println("\n=== 0. validation: GPU PSFs + outer gradient vs CPU (get_fftPSFs, outer_gradient via Zygote) ===")
+    # stage-by-stage check at one (freq, z) pair, to localize any PSF discrepancy
+    let iF = 1, iZ = 1
+        E.gpu_compute_fftPSFs!(pm, gim, geoms)
+        x0 = (geoms .- pm.lb) .* 2 ./ (pm.ub - pm.lb) .- 1
+        inc_gpu = Array(E.efield_point_source.(pm.gridx, reshape(pm.gridx, 1, :), pm.zc[iZ], pm.kinc[iF]))
+        t_gpu = Array(E._clenshaw!(pm, CuArray(x0), view(pm.coefs, :, iF)))
+        t_cpu = surrogates[iF].(geoms)
+        far_cpu = E.near_to_far_field(incidents[iF, iZ] .* t_cpu, n2f_kernels[iF], plans_n2f[1])
+        PSF_cpu = E.far_field_to_PSF(far_cpu, freqs[iF], php, imghp, PSF_scale)
+        @printf("  pair (1,1): incident %.2e  surrogate %.2e  far field %.2e  PSF %.2e\n",
+                relerr(inc_gpu, incidents[iF, iZ]), relerr(t_gpu, t_cpu), relerr(Array(pm.far[:, :, iZ, iF]), far_cpu),
+                relerr(Array(E.gpu_PSFs(pm)[:, :, 1]), PSF_cpu))
+        println("  kinc GPU = ", pm.kinc[iF], "   zc = ", pm.zc[iZ], "   incident CPU[1,1] = ", incidents[iF, iZ][1, 1], "   GPU = ", inc_gpu[1, 1])
+        fftPSFs_unit = E.get_fftPSFs(freqs, incidents, surrogates, geoms, n2f_kernels, plans_n2f, plans_PSF, php, imghp, 1.0)
+        println("  PSF_scale via CPU PSFs = ", E.choose_PSF_scale(E.make_image_from_3D(object_reference, fftPSFs_unit, weights, plans_PSF[1], php, imghp), 1.0; target_mean = 1.0),
+                "   via GPU PSFs = ", PSF_scale)
+        flush(stdout)
+    end
     Random.seed!(2)
     geoms_random = rand(php.pillar_width_lb:eps():php.pillar_width_ub, php.num_unit_cells, php.num_unit_cells)
     for (label, g) in (("starting geoms ($(opthp.geoms_init_type))", geoms), ("random geoms", geoms_random))
@@ -149,5 +172,5 @@ jhp_short = E.JobHyperParams(php = php, imghp = imghp, rechp = rechp, opthp = E.
 t_train = @elapsed train_out = E.train_outer_optimization_gpu(gim, geoms, α, β, psf, jhp_short, PSF_scale; verbose = true)
 println("train wall-clock = $(t_train) s  ($(t_train / n_train) s/iteration)")
 println("geoms changed by max ", maximum(abs.(train_out.geoms .- geoms)), "   final α = ", train_out.α, "   final β = ", train_out.β)
-CUDA.memory_status(); println()
+gpu_mem()
 println("\nDone.")
