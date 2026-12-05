@@ -88,5 +88,6 @@ module End2EndThermalImg
     # any merge into dev, so CPU-only use never needs CUDA.jl.
     include("gpu.jl")
     include("gpu_psf.jl")
+    include("gpu_run.jl")
 
 end

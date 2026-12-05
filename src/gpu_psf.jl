@@ -52,9 +52,11 @@ mutable struct GPUPSFModel{TR2, TC2, TC3, TC4, TR1, P1, P2}
     kinc::Vector{Float64}      # incident wavenumber n_substrate * 2π f, per freq
     zc::Vector{Float64}        # PSF_zcoords
     psf_factor::Vector{Float64}  # unit_cell_length / sampleN * PSF_scale / freq, per freq
+    psf_factor_unit::Vector{Float64}  # the same at PSF_scale = 1 (see gpu_set_PSF_scale!)
     gridx::TR1                 # Nuc unit-cell centre coordinates (column)
     Kn2f::TC3                  # Nn2f x Nn2f x nF n2f kernels (already FFT'd)
-    nearbuf::TC3               # Nn2f x Nn2f x nZ work buffer
+    zchunk::Int                # depths per batched n2f FFT (nearbuf's third dimension)
+    nearbuf::TC3               # Nn2f x Nn2f x zchunk work buffer
     far::TC4                   # Nfar x Nfar x nZ x nF far fields of the last forward pass
     x0::TR2                    # geoms mapped to [-1, 1] (last forward pass)
     cbuf::NTuple{3, TC2}       # Nuc x Nuc Clenshaw work buffers
@@ -63,7 +65,12 @@ mutable struct GPUPSFModel{TR2, TC2, TC3, TC4, TR1, P1, P2}
 end
 
 # n2f_kernels: from get_n2f_kernels (CPU), uploaded once. surrogates: load_surrogate_models(php).
-function gpu_psf_model(surrogates, n2f_kernels, freqs, php::PhysicsHyperParams, imghp::ImagingHyperParams, PSF_scale; device = CuArray)
+# zchunk: how many PSF depths go through one batched Nn2f x Nn2f FFT. The work buffer is
+# Nn2f^2 * zchunk complex values (~0.1 GB per depth at production size), so this bounds GPU memory
+# independently of PSF_zlen; results don't depend on it. A final partial chunk just leaves its
+# unused slices zero.
+function gpu_psf_model(surrogates, n2f_kernels, freqs, php::PhysicsHyperParams, imghp::ImagingHyperParams, PSF_scale;
+                       device = CuArray, zchunk = 9)
     @assert imghp.sampleN == 1 "gpu_psf_model assumes sampleN == 1"
     nF, nZ = length(freqs), imghp.PSF_zlen
     Nuc = php.num_unit_cells
@@ -84,11 +91,13 @@ function gpu_psf_model(surrogates, n2f_kernels, freqs, php::PhysicsHyperParams, 
     for iF in 1:nF
         Kn2f_host[:, :, iF] .= n2f_kernels[iF]
     end
-    nearbuf = device(zeros(ComplexF64, Nn2f, Nn2f, nZ))
+    zchunk = clamp(zchunk, 1, nZ)
+    nearbuf = device(zeros(ComplexF64, Nn2f, Nn2f, zchunk))
+    psf_factor_unit = [php.unit_cell_length / imghp.sampleN / f for f in freqs]
     GPUPSFModel(nF, nZ, Nuc, Nn2f, Nfar, imghp.binN, psfN, lb, ub, coefs, dcoefs, kinc,
         collect(Float64, get_PSF_zcoords(imghp)),
-        [php.unit_cell_length / imghp.sampleN * PSF_scale / f for f in freqs],
-        device(grid), device(Kn2f_host), nearbuf,
+        [php.unit_cell_length / imghp.sampleN * PSF_scale / f for f in freqs], psf_factor_unit,
+        device(grid), device(Kn2f_host), zchunk, nearbuf,
         device(zeros(ComplexF64, Nfar, Nfar, nZ, nF)),
         device(zeros(Nuc, Nuc)),
         (device(zeros(ComplexF64, Nuc, Nuc)), device(zeros(ComplexF64, Nuc, Nuc)), device(zeros(ComplexF64, Nuc, Nuc))),
@@ -117,6 +126,11 @@ function _clenshaw!(pm::GPUPSFModel, x, c::AbstractVector)
     tmp
 end
 
+_zchunks(pm::GPUPSFModel) = (z0:min(z0 + pm.zchunk - 1, pm.nZ) for z0 in 1:pm.zchunk:pm.nZ)
+
+# Changes the PSF_scale used by subsequent gpu_compute_fftPSFs! calls (PSFs are exactly linear in it).
+gpu_set_PSF_scale!(pm::GPUPSFModel, PSF_scale) = (pm.psf_factor .= pm.psf_factor_unit .* PSF_scale; pm)
+
 # Computes every fftPSF for geoms on the device and writes them into gim.fftK (same layout as
 # gpu_update_fftPSFs!). Also keeps the far fields (pm.far) and mapped geoms (pm.x0) for the adjoint.
 function gpu_compute_fftPSFs!(pm::GPUPSFModel, gim::GPUImager, geoms)
@@ -126,13 +140,17 @@ function gpu_compute_fftPSFs!(pm::GPUPSFModel, gim::GPUImager, geoms)
     pm.x0 .= (gim.device(geoms) .- pm.lb) .* 2 ./ (pm.ub - pm.lb) .- 1
     for iF in 1:nF
         t = _clenshaw!(pm, pm.x0, view(pm.coefs, :, iF))
-        fill!(pm.nearbuf, 0)
-        view(pm.nearbuf, 1:Nuc, 1:Nuc, :) .= efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), zc, pm.kinc[iF]) .* t
-        pm.plan_fwd * pm.nearbuf
-        pm.nearbuf .*= view(pm.Kn2f, :, :, iF)
-        pm.plan_inv * pm.nearbuf
+        for zr in _zchunks(pm)
+            m = length(zr)
+            fill!(pm.nearbuf, 0)
+            view(pm.nearbuf, 1:Nuc, 1:Nuc, 1:m) .=
+                efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), view(zc, :, :, zr), pm.kinc[iF]) .* t
+            pm.plan_fwd * pm.nearbuf
+            pm.nearbuf .*= view(pm.Kn2f, :, :, iF)
+            pm.plan_inv * pm.nearbuf
+            view(pm.far, :, :, zr, iF) .= view(pm.nearbuf, Nuc+1:Nuc+Nfar, Nuc+1:Nuc+Nfar, 1:m)
+        end
         farF = view(pm.far, :, :, :, iF)
-        farF .= view(pm.nearbuf, Nuc+1:Nuc+Nfar, Nuc+1:Nuc+Nfar, :)
         binned = sum(reshape(abs2.(farF), b, psfN, b, psfN, nZ); dims = (1, 3))
         view(gim.padbuf, :, :, iF:nF:nF*nZ) .= pm.psf_factor[iF] .* reshape(binned, psfN, psfN, nZ)
     end
@@ -153,6 +171,13 @@ function gpu_PSFs(pm::GPUPSFModel)
     out
 end
 
+# gpu_PSFs as a host nF x nZ Matrix of psfN x psfN matrices -- the layout gather_PSFs_distributed /
+# get_PSFs return and plot_PSFs_grid expects.
+function gpu_PSFs_grid(pm::GPUPSFModel)
+    P = Array(gpu_PSFs(pm))
+    [P[:, :, iF + (iZ - 1) * pm.nF] for iF in 1:pm.nF, iZ in 1:pm.nZ]
+end
+
 # Δgeoms (Nuc x Nuc, host Matrix) from ΔPSF (psfN x psfN x nPairs, real, device) = ∂Φ/∂PSF,
 # at the geoms of the last gpu_compute_fftPSFs! call.
 function gpu_Δgeoms(pm::GPUPSFModel, gim::GPUImager, ΔPSF)
@@ -163,15 +188,20 @@ function gpu_Δgeoms(pm::GPUPSFModel, gim::GPUImager, ΔPSF)
     for iF in 1:nF
         ΔP = reshape(ΔPSF[:, :, iF:nF:nF*nZ], 1, psfN, 1, psfN, nZ)   # copy: contiguous for reshape
         farF = reshape(view(pm.far, :, :, :, iF), b, psfN, b, psfN, nZ)
-        # Δfar = 2 far ⊙ c_f repeat(ΔPSF), written into the crop region; rest of the buffer zero
-        fill!(pm.nearbuf, 0)
-        reshape_target = view(pm.nearbuf, Nuc+1:Nuc+Nfar, Nuc+1:Nuc+Nfar, :)
-        reshape_target .= reshape((2 * pm.psf_factor[iF]) .* farF .* ΔP, Nfar, Nfar, nZ)
-        pm.plan_fwd * pm.nearbuf
-        pm.nearbuf .*= conj.(view(pm.Kn2f, :, :, iF))
-        pm.plan_inv * pm.nearbuf
-        Δt = dropdims(sum(conj.(efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), zc, pm.kinc[iF])) .*
-                          view(pm.nearbuf, 1:Nuc, 1:Nuc, :); dims = 3); dims = 3)
+        # Δfar = 2 far ⊙ c_f repeat(ΔPSF), all depths at once
+        Δfar = reshape((2 * pm.psf_factor[iF]) .* farF .* ΔP, Nfar, Nfar, nZ)
+        Δt = similar(pm.cbuf[1]); fill!(Δt, 0)
+        for zr in _zchunks(pm)
+            m = length(zr)
+            # crop'(Δfar): into the crop region, rest of the buffer zero
+            fill!(pm.nearbuf, 0)
+            view(pm.nearbuf, Nuc+1:Nuc+Nfar, Nuc+1:Nuc+Nfar, 1:m) .= view(Δfar, :, :, zr)
+            pm.plan_fwd * pm.nearbuf
+            pm.nearbuf .*= conj.(view(pm.Kn2f, :, :, iF))
+            pm.plan_inv * pm.nearbuf
+            Δt .+= dropdims(sum(conj.(efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), view(zc, :, :, zr), pm.kinc[iF])) .*
+                                view(pm.nearbuf, 1:Nuc, 1:Nuc, 1:m); dims = 3); dims = 3)
+        end
         ds = _clenshaw!(pm, pm.x0, view(pm.dcoefs, :, iF))
         Δg .+= real.(conj.(ds) .* Δt)
     end
