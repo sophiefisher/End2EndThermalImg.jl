@@ -73,15 +73,14 @@ function recompute_fftPSFs_shard!(geoms, freqs, php, imghp, PSF_scale)
     # thread writes its own disjoint index i) and only builds the Dict afterward, sequentially,
     # rather than mutating a Dict concurrently from inside @threads.
     results = Vector{Matrix{ComplexF64}}(undef, length(_shard_grid_inds))
-    @threads for i in eachindex(_shard_grid_inds)
+    foreach_chunk(length(_shard_grid_inds), min(length(Main.plans_n2f), length(Main.plans_PSF))) do i, c
         idx = _shard_grid_inds[i]
         iF, iZ = Tuple(idx)
-        tid = threadid()
         results[i] = get_fftPSF(
             get_PSF_at_freq_and_z(
                 freqs[iF], _incidents_shard[(iF, iZ)], Main.surrogates[iF], geoms,
-                Main.n2f_kernels[iF], Main.plans_n2f[tid], php, imghp, PSF_scale),
-            Main.plans_PSF[tid])
+                Main.n2f_kernels[iF], Main.plans_n2f[c], php, imghp, PSF_scale),
+            Main.plans_PSF[c])
     end
     shard = Dict{Tuple{Int,Int}, Matrix{ComplexF64}}(
         Tuple(_shard_grid_inds[i]) => results[i] for i in eachindex(_shard_grid_inds))

@@ -76,9 +76,9 @@ function ChainRulesCore.rrule(::typeof(get_fftPSFs_from_precomputed), geoms, fft
     inds = CartesianIndices((1:nF, 1:PSF_zlen))
 
     function pullback(ΔfftPSFs)
-        Δgeoms_per_thread = [zeros(size(geoms)) for _ in 1:nthreads()]
-        @threads for idx in eachindex(inds)
-            tid = threadid()
+        nchunks = min(length(plans_n2f), length(plans_PSF))
+        Δgeoms_per_chunk = [zeros(size(geoms)) for _ in 1:nchunks]
+        foreach_chunk(length(inds), nchunks) do idx, c
             I = inds[idx]
             iF, iZ = I[1], I[2]
             # everything the closure needs hoisted into locals first (matching Δgeoms_at_pair,
@@ -89,8 +89,8 @@ function ChainRulesCore.rrule(::typeof(get_fftPSFs_from_precomputed), geoms, fft
             incident = incidents[iF, iZ]
             surrogate = surrogates[iF]
             n2f_k = n2f_kernels[iF]
-            plan_n2f = plans_n2f[tid]
-            plan_PSF = plans_PSF[tid]
+            plan_n2f = plans_n2f[c]
+            plan_PSF = plans_PSF[c]
             Δy = ΔfftPSFs[iF, iZ]
             Δgeoms_local = Zygote.gradient(
                 g -> real(dot(get_fftPSF(get_PSF_at_freq_and_z(
@@ -99,9 +99,9 @@ function ChainRulesCore.rrule(::typeof(get_fftPSFs_from_precomputed), geoms, fft
                 ), plan_PSF), Δy)),
                 geoms
             )[1]
-            Δgeoms_per_thread[tid] .+= Δgeoms_local
+            Δgeoms_per_chunk[c] .+= Δgeoms_local
         end
-        Δgeoms = sum(Δgeoms_per_thread)
+        Δgeoms = sum(Δgeoms_per_chunk)
         return NoTangent(), Δgeoms, NoTangent(), NoTangent(), NoTangent(), NoTangent(), NoTangent(), NoTangent(), NoTangent(), NoTangent(), NoTangent(), NoTangent()
     end
 

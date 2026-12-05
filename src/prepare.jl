@@ -545,10 +545,30 @@ get_object_zextent(object_type::LoadedObject) = (object_type.zlb_μm, object_typ
 # get_object_zextent's GaussianObject case applying here too.
 get_object_Textent(object_type::AbstractObjectType) = (object_type.Tlb, object_type.Tub)
 
-# Deterministic seed derived from (php, imghp) -- the same values always hash to the same seed
-# (confirmed: Julia's default struct hash is fieldwise/value-based, not objectid-based, so this is
-# stable across separate Julia processes/job submissions, not just within one).
-tuning_seed(php::PhysicsHyperParams, imghp::ImagingHyperParams) = hash((php, imghp))
+# Deterministic seed derived from the VALUES of (php, imghp) (plus an optional tag), stable across
+# Julia processes, job submissions, and -- importantly -- package rebuilds. It is a 64-bit FNV-1a
+# hash of the same "label = value" text write_param_lines writes to params.txt. (It used to be
+# hash((php, imghp)), but Julia's default struct hash mixes in a hash of the struct's *type*, which
+# changes every time the package is precompiled -- confirmed: identical source gave a new seed
+# after each rebuild -- so the "reproducible" draws below silently changed between jobs, e.g.
+# PSF_scale 2.235e10 / 2.049e10 / 2.170e10 for three runs with identical parameters and geoms.)
+# The seed changes if any php/imghp field's value changes, or a field is added/removed/renamed.
+function _fnv1a64(s::AbstractString)
+    h = 0xcbf29ce484222325
+    for b in codeunits(s)
+        h = (h ⊻ b) * 0x00000100000001b3
+    end
+    h
+end
+
+function _param_text(php::PhysicsHyperParams, imghp::ImagingHyperParams)
+    io = IOBuffer()
+    write_param_lines(io, :php, php)
+    write_param_lines(io, :imghp, imghp)
+    String(take!(io))
+end
+
+tuning_seed(php::PhysicsHyperParams, imghp::ImagingHyperParams) = _fnv1a64(_param_text(php, imghp))
 
 # Runs f() with the global RNG temporarily seeded to tuning_seed(php, imghp), then restores the RNG
 # to whatever state it was in before this call -- so f()'s draws become a reproducible function of
@@ -560,11 +580,11 @@ tuning_seed(php::PhysicsHyperParams, imghp::ImagingHyperParams) = hash((php, img
 # draw taken right after this call is bit-for-bit identical to the same draw taken with no call to
 # this function in between at all.
 #
-# Used to make choosing PSF_scale's reference object (scripts/endtoend_opt.jl) and
-# resolve_initial_α_β's object/noise draw (src/tune_regularization.jl) reproducible -- which is
-# also what lets find_or_resolve_initial_α_β's cache (src/tune_regularization.jl) actually hit
-# across separate job submissions with the same hyperparameters, rather than comparing against
-# results from an unreproducible random draw.
+# Untagged draws (all with the SAME seed, so each one's first get_object call returns the same
+# object): PSF_scale's reference object (scripts/endtoend_opt.jl) and the random test object/noise
+# for the initial/final/checkpoint reconstruction plots (src/optimize.jl). Reproducing PSF_scale is
+# also what makes a find_or_resolve_initial_α_β cache hit (src/tune_regularization.jl) valid across
+# job submissions; the cache additionally checks PSF_scale itself.
 function with_tuning_rng(f, php::PhysicsHyperParams, imghp::ImagingHyperParams)
     saved_rng = copy(Random.default_rng())
     Random.seed!(tuning_seed(php, imghp))
@@ -576,15 +596,14 @@ function with_tuning_rng(f, php::PhysicsHyperParams, imghp::ImagingHyperParams)
 end
 
 # Tagged variants of tuning_seed/with_tuning_rng, for draws that need the same reproducibility
-# property (a deterministic function of (php, imghp), restored afterward) but must NOT collide
-# with the untagged draw above or with each other -- e.g. run_and_save_outer_optimization_distributed
-# (src/optimize.jl) drawing noise for several named extra_test_objects (none of which have any
-# randomness of their own to draw first, unlike the untagged draw's get_object(imghp) call, so
-# without a distinguishing tag every one of them would make the exact same first randn! call right
-# after an identical reseed and come out bit-for-bit identical to each other). The untagged methods
-# above are left completely unchanged so every existing call site's seed (and therefore its
-# draws) stays exactly as it was.
-tuning_seed(php::PhysicsHyperParams, imghp::ImagingHyperParams, tag) = hash((php, imghp, tag))
+# property (a deterministic function of (php, imghp), restored afterward) but must NOT coincide
+# with the untagged draw above or with each other: resolve_initial_α_β's tuning object/noise (tag
+# "tune", src/tune_regularization.jl -- kept independent of the untagged test object/noise so α/β
+# aren't tuned on the very draw the initial/final reconstruction plots show), and the noise for
+# each named extra_test_object (tagged by its name, src/optimize.jl -- those objects are
+# deterministic, so without distinct tags every one would get bit-for-bit the same noise).
+tuning_seed(php::PhysicsHyperParams, imghp::ImagingHyperParams, tag) =
+    _fnv1a64(_param_text(php, imghp) * "tag = " * string(tag) * "\n")
 
 function with_tuning_rng(f, php::PhysicsHyperParams, imghp::ImagingHyperParams, tag)
     saved_rng = copy(Random.default_rng())
