@@ -1,0 +1,30 @@
+#!/bin/bash
+
+# Single-GPU-node PSF_zlen convergence study -- see scripts/gpu/psf_zlen_convergence_gpu.jl, e.g.
+#   sbatch --export=ALL,E2E_LENS_GEOMS=$HOME/End2EndThermalImg.jl/convergence_studies/psf_zlen_2026-11-09T17:57:18.885/results.jld2 cluster_scripts/run_psf_zlen_convergence_gpu.sh
+
+#SBATCH --job-name=psf_zlen_convergence_gpu
+#SBATCH --output=logs/log-%j-%x.out
+#SBATCH --partition=xeon-g6-volta
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=40
+#SBATCH --gres=gpu:volta:1
+
+source /etc/profile
+module load anaconda/Python-ML-2025a
+module load julia/1.11.3
+
+export JULIA_CONDAPKG_BACKEND="Null"
+PROJECT_DIR="${SLURM_SUBMIT_DIR}"
+
+julia --project=${PROJECT_DIR} --threads=${SLURM_CPUS_PER_TASK} -e 'import Pkg; Pkg.instantiate(); Pkg.precompile(io=devnull)'
+
+julia --project=${PROJECT_DIR} --threads=${SLURM_CPUS_PER_TASK} scripts/gpu/psf_zlen_convergence_gpu.jl
+
+# copy the job log into the convergence_studies/psf_zlen_<datetime>/ run folder
+LOG_FILE="logs/log-${SLURM_JOB_ID}-${SLURM_JOB_NAME}.out"
+RUN_FOLDER=$(grep -m 1 "^run_folder" "$LOG_FILE" | sed 's/^run_folder[[:space:]]*=[[:space:]]*//')
+if [ -n "$RUN_FOLDER" ] && [ -d "$RUN_FOLDER" ]; then
+    cp "$LOG_FILE" "$RUN_FOLDER/log.out"
+fi
