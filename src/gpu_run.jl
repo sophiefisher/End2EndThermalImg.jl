@@ -66,9 +66,25 @@ _draw_test_objects(php, imghp, extra_test_objects) = (
      end
      for (name, object_type) in extra_test_objects])
 
+# Code version of the package checkout that's running: branch, commit, and any uncommitted changes
+# to tracked files (untracked files ignored). Best-effort -- never fails the run.
+function _git_provenance(dir = dirname(@__DIR__))
+    try
+        git(args...) = readchomp(Cmd(`git -C $dir $args`))
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        commit = git("rev-parse", "HEAD")
+        modified = filter(!isempty, split(git("status", "--porcelain", "--untracked-files=no"), '\n'))
+        "git branch: $branch\ngit commit: $commit\n" *
+            (isempty(modified) ? "uncommitted changes to tracked files: none\n" :
+             "uncommitted changes to tracked files:\n" * join("  " .* modified, "\n") * "\n")
+    catch err
+        "git provenance unavailable: $(sprint(showerror, err))\n"
+    end
+end
+
 _write_backend_note(run_folder) = write(joinpath(run_folder, "backend.txt"),
     "GPU (single node): $(CUDA.functional() ? CUDA.name(CUDA.device()) : "no functional CUDA device")\n" *
-    "Julia threads: $(Threads.nthreads())\n")
+    "Julia threads: $(Threads.nthreads())\n" * _git_provenance())
 
 # GPU analogue of run_and_save_outer_optimization_distributed (src/optimize.jl) -- see its comment
 # for the run-folder contents. Differences: α/β must be literal (:auto is not supported on the GPU
