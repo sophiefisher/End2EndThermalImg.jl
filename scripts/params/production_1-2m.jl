@@ -16,10 +16,16 @@
 #   - PSF and object z-range both 1-2 m, z_middle at the midpoint (1.5 m). No margin: the
 #     reconstruction's zmap bounds are the PSF range, so true depths can now sit right at a bound
 #     (more pixels likely pinned/active; handled correctly by the active-variable treatment).
-#   - PSF_zlen = 9 (PSF spacing 12.5 cm): from the psf_zlen convergence studies over 0.9-2.1 m
-#     (convergence_studies/psf_zlen_2026-11-06T18:16:13.263, ..._2026-11-09T17:57:18.885, spacing
-#     15 cm; those used freq_order = 40 and smoothness_order = 3.0) -- the narrower range only makes
-#     the same PSF_zlen finer.
+#   - freq_order = 40 (was 20 while production ran on CPUs): convergence_studies/freq_order_2026-11-06T15:26:58.972
+#     -- relative L2 image error vs. freq_order = 80 is 4.5% at 20 but 0.50% at 40 for the
+#     monochromatic lens (0.45% / 0.16% for random geoms).
+#   - PSF_zlen = 17 (PSF spacing 6.25 cm; was 9): GPU study at exactly these settings (1-2 m,
+#     freq_order = 40, smoothness_order = Inf), convergence_studies/psf_zlen_2026-12-07T13:01:53.507
+#     (PSF_zlen 3-33) + ..._2026-12-07T13:01:14.983 (reference PSF_zlen = 65), in the GPU clone.
+#     Relative L2 image error vs. 65 at PSF_zlen = 9 / 17 / 33: uniform 0.45% / 0.07% / 0.05%,
+#     random 0.49% / 0.09% / 0.06%, lens 0.61% / 0.15% / 0.08% -- ~4x per halving up to 17, then a
+#     ~0.05-0.08% floor, so 33 would double the cost for little gain. (The older 0.9-2.1 m studies,
+#     psf_zlen_2026-11-*, used smoothness_order = 3.0 and don't carry over.)
 #   - α_init/β_init = 1e-7/1e-12: originally from convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328
 #     (monochromatic-lens initial geoms, PSF range 0.9-2.1 m); re-checked for this exact set
 #     (uniform initial geoms, PSF range 1-2 m) in convergence_studies/alpha_beta_sweep_2026-12-03T20:05:20.411:
@@ -34,7 +40,7 @@ _αβ_override = @isdefined(αβ_init_override) ? αβ_init_override : (nothing,
 php = PhysicsHyperParams(
     λlb_μm = 8.0,
     λub_μm = 12.0,
-    freq_order = 20,
+    freq_order = 40,
     focal_length_μm = 2.0e4,
     num_unit_cells = 2048,
     unit_cell_length_μm = 4.0,
@@ -55,7 +61,7 @@ imghp = ImagingHyperParams(
     sampleN = 1,
     PSF_zlb_μm = -2.0e6,
     PSF_zub_μm = -1.0e6,
-    PSF_zlen = 9,
+    PSF_zlen = 17,
     smoothness_order = Inf,
     object_type = UniformlyRandomObject(Tlb = 136.15, Tub = 450.15, zlb_μm = -2.0e6, zub_μm = -1.0e6, zlen = 100_000, php = php),
     noise_type = RelativeNoise(0.01),
