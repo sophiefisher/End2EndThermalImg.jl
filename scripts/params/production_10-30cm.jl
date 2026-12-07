@@ -15,9 +15,23 @@
 #   - PSF and object z-range 10-30 cm, z_middle at the midpoint (20 cm). Both lie within
 #     z_paraxial_limit (4.53 cm) and z_farfield_limit (11.2 m); see system_param_notes in
 #     src/prepare.jl for the depth-bin breakdown (~75-112 distinguishable bins in this range).
-#   - PSF_zlen = 17: convergence_studies/psf_zlen_2026-12-02T18:55:10.809 -- uniform geoms converged
-#     to ~0.1% by 17; random geoms plateau near ~0.8% (not yet understood).
-#   - freq_order = 20; geoms_init_type = "uniform".
+#   - freq_order = 40, PSF_zlen = 65 (were 20 / 17): GPU convergence studies at this range, in the
+#     GPU clone's convergence_studies/, with uniform, random and two lens geometries -- the
+#     0.9-2.1 m monochromatic lens (focused at 1.5 m, so defocused here) and one focused at 20 cm
+#     (inversedesign/monochromatic_lens_2026-12-07T15:54:00.558). The focused lens is by far the
+#     hardest case, and the one an optimized design is likely to move towards:
+#       freq_order vs 80 (PSF_zlen 17; freq_order_2026-12-07T16:14:00.104 + ..T16:13:56.858):
+#         at 20 / 40: focused lens 3.9% / 0.92%, uniform 0.74% / 0.046%, random 0.74% / 0.41%
+#       PSF_zlen vs 129 (freq_order 20; psf_zlen_2026-12-07T16:15:12.735 + ..T16:14:34.699):
+#         at 17 / 33 / 65: focused lens 5.2% / 3.8% / 1.4%, uniform 0.12% / 0.080% / 0.031%,
+#         random 1.1% / 0.94% / 0.54%  (129 itself may not be fully converged for the focused lens)
+#     So ~1% + ~1.4% model error for a focusing design, near the 1% noise level. Finer settings
+#     (freq_order 80 or PSF_zlen 129) don't fit in a V100's 32 GB as the GPU code stands.
+#     Cost (3-iteration test, job 6409917, V100): ~105-125 s/iteration (PSFs 13.7 s, outer gradient
+#     14.2 s, minres ~56 s, reconstruction 20-40 s) -> ~33-38 h per 1000 iterations; GPU memory
+#     nearly full (the run completed without running out). The end-of-run / checkpoint PSF-grid
+#     plots (41 x 65 panels) take ~6-7 min each.
+#   - geoms_init_type = "uniform".
 #   - α_init/β_init defaults are carried over from the 1-2 m set (1e-7/1e-12, tuned at 0.9-2.1 m) as placeholders
 #     only -- not yet tuned for this range (scripts/test_reconstruction_alpha_beta.jl sweep pending).
 
@@ -28,7 +42,7 @@ _αβ_override = @isdefined(αβ_init_override) ? αβ_init_override : (nothing,
 php = PhysicsHyperParams(
     λlb_μm = 8.0,
     λub_μm = 12.0,
-    freq_order = 20,
+    freq_order = 40,
     focal_length_μm = 2.0e4,
     num_unit_cells = 2048,
     unit_cell_length_μm = 4.0,
@@ -51,7 +65,7 @@ imghp = ImagingHyperParams(
     sampleN = 1,
     PSF_zlb_μm = -3.0e5,
     PSF_zub_μm = -1.0e5,
-    PSF_zlen = 17,
+    PSF_zlen = 65,
     smoothness_order = Inf,
     object_type = UniformlyRandomObject(Tlb = 136.15, Tub = 450.15, zlb_μm = -3.0e5, zub_μm = -1.0e5, zlen = 100_000, php = php),
     noise_type = RelativeNoise(0.01),
