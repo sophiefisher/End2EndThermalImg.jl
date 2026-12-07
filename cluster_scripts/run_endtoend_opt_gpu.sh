@@ -9,7 +9,9 @@
 #SBATCH --partition=xeon-g6-volta
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=40
+# half a node (20 of 40 cores, 1 of 2 V100s) so two GPU jobs can share a node -- the CPU side is
+# essentially single-threaded (measured ~1.1 cores busy during production job 6409050)
+#SBATCH --cpus-per-task=20
 #SBATCH --gres=gpu:volta:1
 
 source /etc/profile

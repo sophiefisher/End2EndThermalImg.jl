@@ -25,6 +25,22 @@ function gpu_setup(php::PhysicsHyperParams, imghp::ImagingHyperParams; zchunk = 
     (; gim, pm, freqs, weights, PSF_zcoords)
 end
 
+# Frees a gpu_setup's device arrays right away instead of waiting for the GC -- for scripts that
+# build several setups in one process (convergence studies), where relying on the GC left the
+# previous setup's ~10 GB still allocated when the next one was built (job 6408375). `g` must not
+# be used afterwards. No-op for device = Array.
+function gpu_release!(g)
+    for obj in (g.pm, g.gim), name in fieldnames(typeof(obj))
+        x = getfield(obj, name)
+        for a in (x isa Tuple ? x : (x,))
+            a isa CuArray && CUDA.unsafe_free!(a)
+        end
+    end
+    GC.gc(true)
+    CUDA.functional() && CUDA.reclaim()
+    nothing
+end
+
 # Chooses PSF_scale exactly as scripts/endtoend_opt.jl does -- image the seeded reference object
 # (with_tuning_rng) at scale 1, rescale so mean(image) = 1 -- then sets it on the PSF model and
 # leaves the GPU kernels computed at (geoms, PSF_scale).

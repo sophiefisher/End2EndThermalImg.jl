@@ -87,6 +87,8 @@ push!(geometries_geoms, "random" => rand(php.pillar_width_lb:eps():php.pillar_wi
 if !isempty(lens_geoms_file)
     geoms_lens = load(lens_geoms_file, "geoms_mono")
     size(geoms_lens) == (php.num_unit_cells, php.num_unit_cells) || error("lens geoms have size $(size(geoms_lens))")
+    all(php.pillar_width_lb .<= geoms_lens .<= php.pillar_width_ub) ||
+        error("lens geoms $(extrema(geoms_lens)) are outside the pillar-width range ($(php.pillar_width_lb), $(php.pillar_width_ub))")
     push!(geometries_geoms, "lens" => geoms_lens)
     println("lens geoms from ", lens_geoms_file)
 end
@@ -100,11 +102,6 @@ Random.seed!(1)
 object = E.get_object(imghp_ref)
 println("extrema(object.Tmap) = ", extrema(object.Tmap), "  extrema(object.zmap) = ", extrema(object.zmap))
 
-function free_gpu!()
-    GC.gc(true)
-    CUDA.reclaim()
-end
-
 println("\n--- PSF_scale per geometry (at PSF_zlen = $(imghp_ref.PSF_zlen)) ---")
 g = E.gpu_setup(php, imghp_ref; zchunk)
 PSF_scales = Dict{String, Float64}()
@@ -114,7 +111,7 @@ for (label, geoms) in geometries_geoms
     PSF_scales[label] = E.choose_PSF_scale(E.gpu_make_image(g.gim, object), 1.0; target_mean = 1.0)
     println("PSF_scale_", label, " = ", PSF_scales[label])
 end
-g = nothing; free_gpu!()
+E.gpu_release!(g)
 
 images = Dict{Tuple{String, Int}, Matrix{Float64}}()
 for psf_zlen in psf_zlens
@@ -131,7 +128,7 @@ for psf_zlen in psf_zlens
         images[(label, psf_zlen)] = image
         println("  $label: $(round(t_image, digits = 2)) s  mean(image) = $(mean(image))")
     end
-    g = nothing; free_gpu!()
+    E.gpu_release!(g)
 end
 
 # --- Save results ---
