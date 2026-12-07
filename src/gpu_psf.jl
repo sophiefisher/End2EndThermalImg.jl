@@ -69,10 +69,14 @@ end
 # Nn2f^2 * zchunk complex values (~0.1 GB per depth at production size), so this bounds GPU memory
 # independently of PSF_zlen; results don't depend on it. A final partial chunk just leaves its
 # unused slices zero.
+# zcoords: the PSF depths to model (default: all of imghp's PSF_zcoords). A subset -- e.g. one depth,
+# with one-element surrogates/n2f_kernels/freqs for one frequency -- gives a model for just those
+# (freq, z) pairs, as design_monochromatic_lens_gpu uses; such a model is used with
+# gpu_far_fields! / gpu_PSFs / gpu_Δgeoms_from_ΔPSF, not with a GPUImager.
 function gpu_psf_model(surrogates, n2f_kernels, freqs, php::PhysicsHyperParams, imghp::ImagingHyperParams, PSF_scale;
-                       device = CuArray, zchunk = 9)
+                       device = CuArray, zchunk = 9, zcoords = get_PSF_zcoords(imghp))
     @assert imghp.sampleN == 1 "gpu_psf_model assumes sampleN == 1"
-    nF, nZ = length(freqs), imghp.PSF_zlen
+    nF, nZ = length(freqs), length(zcoords)
     Nuc = php.num_unit_cells
     Nn2f = get_n2f_size(php, imghp)
     psfN = imghp.objN + imghp.imgN
@@ -95,7 +99,7 @@ function gpu_psf_model(surrogates, n2f_kernels, freqs, php::PhysicsHyperParams, 
     nearbuf = device(zeros(ComplexF64, Nn2f, Nn2f, zchunk))
     psf_factor_unit = [php.unit_cell_length / imghp.sampleN / f for f in freqs]
     GPUPSFModel(nF, nZ, Nuc, Nn2f, Nfar, imghp.binN, psfN, lb, ub, coefs, dcoefs, kinc,
-        collect(Float64, get_PSF_zcoords(imghp)),
+        collect(Float64, zcoords),
         [php.unit_cell_length / imghp.sampleN * PSF_scale / f for f in freqs], psf_factor_unit,
         device(grid), device(Kn2f_host), zchunk, nearbuf,
         device(zeros(ComplexF64, Nfar, Nfar, nZ, nF)),
@@ -131,13 +135,15 @@ _zchunks(pm::GPUPSFModel) = (z0:min(z0 + pm.zchunk - 1, pm.nZ) for z0 in 1:pm.zc
 # Changes the PSF_scale used by subsequent gpu_compute_fftPSFs! calls (PSFs are exactly linear in it).
 gpu_set_PSF_scale!(pm::GPUPSFModel, PSF_scale) = (pm.psf_factor .= pm.psf_factor_unit .* PSF_scale; pm)
 
-# Computes every fftPSF for geoms on the device and writes them into gim.fftK (same layout as
-# gpu_update_fftPSFs!). Also keeps the far fields (pm.far) and mapped geoms (pm.x0) for the adjoint.
-function gpu_compute_fftPSFs!(pm::GPUPSFModel, gim::GPUImager, geoms)
-    Nuc, Nfar, nZ, nF, b, psfN = pm.Nuc, pm.Nfar, pm.nZ, pm.nF, pm.binN, pm.psfN
-    @assert psfN == gim.P
-    zc = gim.device(reshape(pm.zc, 1, 1, nZ))
-    pm.x0 .= (gim.device(geoms) .- pm.lb) .* 2 ./ (pm.ub - pm.lb) .- 1
+# host array -> an array of the model's device type (CuArray or Array), without needing a GPUImager
+_to_device(pm::GPUPSFModel, A::AbstractArray{T}) where {T} = copyto!(similar(pm.x0, T, size(A)), A)
+
+# Forward pass up to the far fields: fills pm.far (every modelled (freq, z) pair) and pm.x0 (mapped
+# geoms) for geoms. The PSFs then follow from gpu_PSFs(pm); the adjoint from gpu_Δgeoms_from_ΔPSF.
+function gpu_far_fields!(pm::GPUPSFModel, geoms)
+    Nuc, Nfar, nZ, nF = pm.Nuc, pm.Nfar, pm.nZ, pm.nF
+    zc = _to_device(pm, reshape(pm.zc, 1, 1, nZ))
+    pm.x0 .= (_to_device(pm, geoms) .- pm.lb) .* 2 ./ (pm.ub - pm.lb) .- 1
     for iF in 1:nF
         t = _clenshaw!(pm, pm.x0, view(pm.coefs, :, iF))
         for zr in _zchunks(pm)
@@ -150,6 +156,17 @@ function gpu_compute_fftPSFs!(pm::GPUPSFModel, gim::GPUImager, geoms)
             pm.plan_inv * pm.nearbuf
             view(pm.far, :, :, zr, iF) .= view(pm.nearbuf, Nuc+1:Nuc+Nfar, Nuc+1:Nuc+Nfar, 1:m)
         end
+    end
+    pm
+end
+
+# Computes every fftPSF for geoms on the device and writes them into gim.fftK (same layout as
+# gpu_update_fftPSFs!). Also keeps the far fields (pm.far) and mapped geoms (pm.x0) for the adjoint.
+function gpu_compute_fftPSFs!(pm::GPUPSFModel, gim::GPUImager, geoms)
+    nZ, nF, b, psfN = pm.nZ, pm.nF, pm.binN, pm.psfN
+    @assert psfN == gim.P
+    gpu_far_fields!(pm, geoms)
+    for iF in 1:nF
         farF = view(pm.far, :, :, :, iF)
         binned = sum(reshape(abs2.(farF), b, psfN, b, psfN, nZ); dims = (1, 3))
         view(gim.padbuf, :, :, iF:nF:nF*nZ) .= pm.psf_factor[iF] .* reshape(binned, psfN, psfN, nZ)
@@ -180,9 +197,13 @@ end
 
 # Δgeoms (Nuc x Nuc, host Matrix) from ΔPSF (psfN x psfN x nPairs, real, device) = ∂Φ/∂PSF,
 # at the geoms of the last gpu_compute_fftPSFs! call.
-function gpu_Δgeoms(pm::GPUPSFModel, gim::GPUImager, ΔPSF)
+gpu_Δgeoms(pm::GPUPSFModel, gim::GPUImager, ΔPSF) = gpu_Δgeoms_from_ΔPSF(pm, ΔPSF)
+
+# The same, for any model (no GPUImager needed): at the geoms of the last gpu_far_fields! /
+# gpu_compute_fftPSFs! call.
+function gpu_Δgeoms_from_ΔPSF(pm::GPUPSFModel, ΔPSF)
     Nuc, Nfar, nZ, nF, b, psfN = pm.Nuc, pm.Nfar, pm.nZ, pm.nF, pm.binN, pm.psfN
-    zc = gim.device(reshape(pm.zc, 1, 1, nZ))
+    zc = _to_device(pm, reshape(pm.zc, 1, 1, nZ))
     Δg = similar(pm.x0)
     fill!(Δg, 0)
     for iF in 1:nF

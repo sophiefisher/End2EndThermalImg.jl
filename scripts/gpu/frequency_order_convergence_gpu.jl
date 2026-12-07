@@ -25,7 +25,9 @@ const E = End2EndThermalImg
 #   E2E_FREQ_ORDERS                 : comma-separated list (default 5,10,20,40,80); largest = reference
 #   E2E_PSF_ZLEN                    : fixed PSF_zlen (default 17)
 #   E2E_SMOOTHNESS_ORDER            : default Inf
-#   E2E_LENS_GEOMS                  : optional .jld2 with `geoms_mono` -- adds a "lens" geometry
+#   E2E_LENS_GEOMS                  : optional .jld2 with `geoms_mono` (a convergence study's results)
+#                                     or `geoms_opt_flat` (an inversedesign/ lens design's results)
+#                                     -- adds a "lens" geometry
 #   E2E_PSF_SCALE_FREQ_ORDER        : freq_order at which PSF_scale is chosen (default 20). Set the
 #                                     same value in every job when splitting one study across jobs
 #                                     (e.g. the 80 reference alone: ~16 GB of GPU memory at PSF_zlen 17).
@@ -87,7 +89,8 @@ geometries_geoms = Pair{String, Matrix{Float64}}["uniform" => E.initialize_geoms
 Random.seed!(2)
 push!(geometries_geoms, "random" => rand(php_ref.pillar_width_lb:eps():php_ref.pillar_width_ub, php_ref.num_unit_cells, php_ref.num_unit_cells))
 if !isempty(lens_geoms_file)
-    geoms_lens = load(lens_geoms_file, "geoms_mono")
+    lens_saved = load(lens_geoms_file)   # a convergence study's results.jld2 (geoms_mono) or a lens design's (geoms_opt_flat)
+    geoms_lens = haskey(lens_saved, "geoms_mono") ? lens_saved["geoms_mono"] : E.unflatten_square_matrix(lens_saved["geoms_opt_flat"])
     size(geoms_lens) == (php_ref.num_unit_cells, php_ref.num_unit_cells) || error("lens geoms have size $(size(geoms_lens))")
     all(php_ref.pillar_width_lb .<= geoms_lens .<= php_ref.pillar_width_ub) ||
         error("lens geoms $(extrema(geoms_lens)) are outside the pillar-width range ($(php_ref.pillar_width_lb), $(php_ref.pillar_width_ub))")

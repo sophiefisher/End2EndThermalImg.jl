@@ -89,5 +89,6 @@ module End2EndThermalImg
     include("gpu.jl")
     include("gpu_psf.jl")
     include("gpu_run.jl")
+    include("gpu_inversedesign.jl")
 
 end

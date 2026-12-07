@@ -21,8 +21,9 @@ const E = End2EndThermalImg
 #                                     (largest) is the reference
 #   E2E_FREQ_ORDER                  : default 40
 #   E2E_SMOOTHNESS_ORDER            : default Inf
-#   E2E_LENS_GEOMS                  : optional .jld2 with a `geoms_mono` entry (e.g. an earlier
-#                                     convergence study's results.jld2) -- adds a "lens" geometry
+#   E2E_LENS_GEOMS                  : optional .jld2 with `geoms_mono` (an earlier convergence
+#                                     study's results.jld2) or `geoms_opt_flat` (an inversedesign/
+#                                     lens design's results.jld2) -- adds a "lens" geometry
 #   E2E_ZCHUNK                      : PSF depths per batched n2f FFT (default 9)
 #   E2E_PSF_SCALE_ZLEN              : PSF_zlen at which each geometry's PSF_scale is chosen
 #                                     (default: the smallest in E2E_PSF_ZLENS). Set it explicitly to
@@ -85,7 +86,8 @@ geometries_geoms = Pair{String, Matrix{Float64}}["uniform" => E.initialize_geoms
 Random.seed!(2)
 push!(geometries_geoms, "random" => rand(php.pillar_width_lb:eps():php.pillar_width_ub, php.num_unit_cells, php.num_unit_cells))
 if !isempty(lens_geoms_file)
-    geoms_lens = load(lens_geoms_file, "geoms_mono")
+    lens_saved = load(lens_geoms_file)   # a convergence study's results.jld2 (geoms_mono) or a lens design's (geoms_opt_flat)
+    geoms_lens = haskey(lens_saved, "geoms_mono") ? lens_saved["geoms_mono"] : E.unflatten_square_matrix(lens_saved["geoms_opt_flat"])
     size(geoms_lens) == (php.num_unit_cells, php.num_unit_cells) || error("lens geoms have size $(size(geoms_lens))")
     all(php.pillar_width_lb .<= geoms_lens .<= php.pillar_width_ub) ||
         error("lens geoms $(extrema(geoms_lens)) are outside the pillar-width range ($(php.pillar_width_lb), $(php.pillar_width_ub))")

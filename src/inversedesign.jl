@@ -66,14 +66,17 @@ end
 # (see find_matching_monochromatic_design), or designs and saves a fresh one (with
 # design_monochromatic_lens's own defaults) if there isn't one yet -- a self-populating cache under
 # inversedesign/, shared across any job that initializes this way.
-function find_or_design_monochromatic_lens(php, imghp)
+# `design` picks the implementation used when a new design is needed: design_monochromatic_lens
+# (CPU, default) or design_monochromatic_lens_gpu (src/gpu_inversedesign.jl) -- both save the same
+# run folder, so either finds the other's designs.
+function find_or_design_monochromatic_lens(php, imghp; design = design_monochromatic_lens)
     match = find_matching_monochromatic_design(php, imghp)
     if match !== nothing
         @info "Reusing existing monochromatic lens design" run_folder=match
         return load_geoms(php, match)
     end
-    @info "No matching monochromatic lens design found; designing a new one"
-    out = design_monochromatic_lens(php, imghp)
+    @info "No matching monochromatic lens design found; designing a new one" design
+    out = design(php, imghp)
     unflatten_square_matrix(out.geoms_opt_flat)
 end
 
