@@ -11,9 +11,13 @@ const E = End2EndThermalImg
 #   sbatch --export=ALL,E2E_PARAMS=scripts/params/production_1-2m.jl cluster_scripts/run_endtoend_opt_gpu.sh
 #
 # Env vars, as in endtoend_opt.jl: E2E_PARAMS (default scripts/params/production_10-30cm.jl),
-# E2E_ALPHA_INIT / E2E_BETA_INIT (literal values only -- :auto isn't supported on the GPU path yet).
-# Plus E2E_ZCHUNK (default 9): PSF depths per batched n2f FFT, which bounds GPU memory; and
-# E2E_MAXEVAL: override opthp.maxeval (e.g. a few iterations for a smoke test).
+# E2E_ALPHA_INIT / E2E_BETA_INIT (a value, or "auto": pre-optimize that one starting from 1e-7).
+# Plus:
+#   E2E_TUNE_ALPHA_BETA  "1": pre-optimize α and β together before training, starting from the
+#                        (literal) α_init/β_init -- see run_and_save_outer_optimization_gpu
+#   E2E_TUNE_MAXEVAL     max evaluations of that pre-optimization (default 100)
+#   E2E_ZCHUNK           PSF depths per batched n2f FFT (default 9), which bounds GPU memory
+#   E2E_MAXEVAL          override opthp.maxeval (e.g. a few iterations for a smoke test)
 
 global_logger(ConsoleLogger(stdout))   # see endtoend_opt.jl
 CUDA.allowscalar(false)
@@ -67,9 +71,12 @@ gaussian_object_type = GaussianObject(
 )
 extra_test_objects = ["MIT" => mit_object_type, "Gaussian" => gaussian_object_type]
 
-println("\n--- running outer optimization on the GPU (", opthp.maxeval, " iterations) ---")
+tune_αβ = get(ENV, "E2E_TUNE_ALPHA_BETA", "0") == "1"
+tune_maxeval = parse(Int, get(ENV, "E2E_TUNE_MAXEVAL", "100"))
+println("\n--- running outer optimization on the GPU (", opthp.maxeval, " iterations; α_init = ", rechp.α_init,
+        ", β_init = ", rechp.β_init, ", pre-optimize α/β: ", tune_αβ || rechp.α_init === :auto || rechp.β_init === :auto, ") ---")
 out = E.run_and_save_outer_optimization_gpu(g, geoms, rechp.α_init, rechp.β_init, jhp, PSF_scale, system_params;
-    verbose = true, extra_test_objects = extra_test_objects)
+    verbose = true, extra_test_objects = extra_test_objects, tune_αβ, tune_maxeval)
 
 println("\n=== Done ===")
 println("run_folder   = ", out.run_folder)
