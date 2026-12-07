@@ -24,6 +24,12 @@ const E = End2EndThermalImg
 #   E2E_LENS_GEOMS                  : optional .jld2 with a `geoms_mono` entry (e.g. an earlier
 #                                     convergence study's results.jld2) -- adds a "lens" geometry
 #   E2E_ZCHUNK                      : PSF depths per batched n2f FFT (default 9)
+#   E2E_PSF_SCALE_ZLEN              : PSF_zlen at which each geometry's PSF_scale is chosen
+#                                     (default: the smallest in E2E_PSF_ZLENS). Set it explicitly to
+#                                     split one study across jobs with consistent scales -- e.g. the
+#                                     largest PSF_zlen alone, since at freq_order = 40 a PSF_zlen = 65
+#                                     setup needs ~17 GB (mostly the nF x nZ far-field buffer) and
+#                                     several successive setups in one process don't fit in 32 GB.
 #
 # Run via: sbatch cluster_scripts/run_psf_zlen_convergence_gpu.sh
 
@@ -71,7 +77,8 @@ make_imghp(psf_zlen) = ImagingHyperParams(
     noise_type = RelativeNoise(0.0),
     php = php
 )
-imghp_ref = make_imghp(minimum(psf_zlens))   # for the object draw / PSF_scale choice only
+psf_scale_zlen = parse(Int, get(ENV, "E2E_PSF_SCALE_ZLEN", string(minimum(psf_zlens))))
+imghp_ref = make_imghp(psf_scale_zlen)   # for the object draw / PSF_scale choice only
 
 println("\n--- fixed geometries ---")
 geometries_geoms = Pair{String, Matrix{Float64}}["uniform" => E.initialize_geoms(php, "uniform")]
@@ -136,7 +143,7 @@ run_folder = joinpath(root, "psf_zlen_$(datetime)")
 mkdir(run_folder)
 E._write_backend_note(run_folder)
 results_file = joinpath(run_folder, "results.jld2")
-@save results_file psf_zlens geometry_labels geometries_geoms object PSF_scales images php imghp_ref psf_zlb_μm psf_zub_μm freq_order smoothness_order lens_geoms_file
+@save results_file psf_zlens geometry_labels geometries_geoms object PSF_scales images php imghp_ref psf_zlb_μm psf_zub_μm freq_order smoothness_order lens_geoms_file psf_scale_zlen
 
 # --- Relative L2 error vs. the finest PSF_zlen, plus successive-level ratios ---
 
