@@ -150,6 +150,74 @@ function run_and_save_outer_optimization_gpu(g, geoms, α, β, jhp::JobHyperPara
     out = train_outer_optimization_gpu(g.gim, geoms, α, β, g.pm, jhp, PSF_scale;
         run_folder = run_folder, datetime = datetime, verbose = verbose)
 
+    _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_initial, test_object, test_noise, extra_draws, jhp; verbose)
+    results_file = joinpath(run_folder, "results.jld2")
+    verbose && @info "Saved results" file=results_file
+    (; results_file, run_folder, geoms = out.geoms, α = out.α, β = out.β, history = out.history)
+end
+
+# Continues a run from its latest checkpoint (results.jld2 in source_folder) into a NEW run folder
+# (the source is left untouched): same php/imghp/opthp/rechp and PSF_scale as the source (taken from
+# its checkpoint, so jhp must be built from those), iterations checkpoint+1 : jhp.opthp.maxeval, the
+# source's history carried over so history.csv / the loss and α/β plots cover the whole run, and the
+# source's initial geoms kept as geoms_init_flat (so the final initial-vs-final comparison is against
+# the true start). Restores the Adam state if the source saved one (optimizer_state.jld2, at the same
+# iteration); otherwise Adam restarts fresh -- its first few steps are then ≈ learning_rate per
+# parameter (sign-like), until its moment estimates rebuild. Writes resumed_from.txt, and
+# reconstruction_resumed*.png at the starting (checkpoint) state.
+function resume_and_save_outer_optimization_gpu(g, source_folder, jhp::JobHyperParams, system_params;
+    verbose = true, extra_test_objects::Vector{<:Pair{String, <:AbstractObjectType}} = Pair{String, AbstractObjectType}[])
+    @unpack php, imghp, rechp, opthp = jhp
+    state = load_checkpoint_state(source_folder)
+    (state.php.num_unit_cells == php.num_unit_cells && state.imghp.PSF_zlen == imghp.PSF_zlen && state.php.freq_order == php.freq_order) ||
+        error("jhp doesn't match the checkpoint's parameters -- build it from load_checkpoint_state(source_folder)")
+    last_iteration = state.history[end].iteration
+    optimizer_state = load_optimizer_state(source_folder, last_iteration)
+    PSF_scale = state.PSF_scale
+    gpu_set_PSF_scale!(g.pm, PSF_scale)
+    geoms = unflatten_square_matrix(state.geoms_opt_flat)
+    α, β = state.α_opt, state.β_opt
+
+    root = ensure_optdata_folder()
+    datetime = now()
+    run_folder = joinpath(root, "opt_$(datetime)")
+    mkdir(run_folder)
+    write_params_summary(joinpath(run_folder, "params.txt"), php, imghp, opthp, rechp, system_params, PSF_scale)
+    _write_backend_note(run_folder)
+    write(joinpath(run_folder, "resumed_from.txt"),
+        "resumed from: $(abspath(source_folder))\n" *
+        "checkpoint iteration: $last_iteration (this run: iterations $(last_iteration + 1) to $(opthp.maxeval))\n" *
+        "α = $α, β = $β, PSF_scale = $PSF_scale\n" *
+        "Adam state: $(optimizer_state === nothing ? "not saved by the source run -- restarted fresh" : "restored from optimizer_state.jld2")\n")
+    verbose && @info "Resuming" source_folder last_iteration α β adam_state_restored = optimizer_state !== nothing
+
+    (test_object, test_noise), extra_draws = _draw_test_objects(php, imghp, extra_test_objects)
+    geoms_init_flat = state.geoms_init_flat
+    PSFs_initial = gpu_PSFs_at(g, unflatten_square_matrix(geoms_init_flat))
+    plot_geoms(geoms_init_flat, php; savefile = "$(run_folder)/geoms_initial.png")
+    gpu_PSFs_at(g, geoms)                       # load the checkpoint geoms' kernels for the reconstructions below
+    _gpu_reconstruction_plot(g, test_object, test_noise, α, β, jhp,
+        "resumed @ iteration $last_iteration: α = $α, β = $β", "$(run_folder)/reconstruction_resumed.png")
+    for (name, (obj, noise)) in extra_draws
+        _gpu_reconstruction_plot(g, obj, noise, α, β, jhp,
+            "$name | resumed @ iteration $last_iteration: α = $α, β = $β", "$(run_folder)/reconstruction_resumed_$(name).png")
+    end
+
+    out = train_outer_optimization_gpu(g.gim, geoms, α, β, g.pm, jhp, PSF_scale;
+        run_folder, datetime, verbose, start_iteration = last_iteration + 1, history = state.history,
+        geoms_init_flat, optimizer_state)
+
+    _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_initial, test_object, test_noise, extra_draws, jhp; verbose)
+    results_file = joinpath(run_folder, "results.jld2")
+    verbose && @info "Saved results" file=results_file
+    (; results_file, run_folder, geoms = out.geoms, α = out.α, β = out.β, history = out.history)
+end
+
+# End-of-run artifacts shared by run_and_save_outer_optimization_gpu and
+# resume_and_save_outer_optimization_gpu: final geoms/PSFs/reconstructions and the initial-vs-final
+# comparisons.
+function _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_initial, test_object, test_noise, extra_draws, jhp; verbose = true)
+    @unpack php = jhp
     verbose && @info "Computing final-state geoms/PSFs/reconstruction comparison artifacts"
     geoms_final_flat = vec(out.geoms)
     PSFs_final = gpu_PSFs_at(g, out.geoms)      # also loads the final geoms' kernels for the reconstructions
@@ -168,10 +236,7 @@ function run_and_save_outer_optimization_gpu(g, geoms, α, β, jhp::JobHyperPara
         extra_title = "initial", savefile = "$(run_folder)/PSFs_initial.png")
     plot_PSFs_grid(PSFs_final, g.PSF_zcoords, g.freqs; vmin = PSF_vmin, vmax = PSF_vmax,
         extra_title = "final", savefile = "$(run_folder)/PSFs_final.png")
-
-    results_file = joinpath(run_folder, "results.jld2")
-    verbose && @info "Saved results" file=results_file
-    (; results_file, run_folder, geoms = out.geoms, α = out.α, β = out.β, history = out.history)
+    nothing
 end
 
 # GPU analogue of save_checkpoint_report (src/optimize.jl) -- same artifacts and file names (see its

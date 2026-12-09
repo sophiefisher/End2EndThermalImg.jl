@@ -179,13 +179,21 @@ end
 # mechanism (src/inversedesign.jl) -- either kind of saved run can seed either kind of future run.
 # geoms_init_flat (the geoms this run started from, unchanged across checkpoints within one run) is
 # saved alongside purely for later reference -- unlike geoms_opt_flat, nothing reloads it.
-function save_optimization_state(run_folder, php, imghp, opthp, rechp, PSF_scale, geoms_init_flat, geoms, α, β, history, datetime)
+# optimizer_state: the Optimisers.jl state tree (Adam moments), if given, saved to its own file
+# optimizer_state.jld2 (results.jld2's format is unchanged) so a run can be resumed exactly -- see
+# resume_and_save_outer_optimization_gpu (src/gpu_run.jl).
+function save_optimization_state(run_folder, php, imghp, opthp, rechp, PSF_scale, geoms_init_flat, geoms, α, β, history, datetime;
+    optimizer_state = nothing)
     geoms_opt_flat = vec(geoms)
     α_opt = α
     β_opt = β
 
     results_file = joinpath(run_folder, "results.jld2")
     @save results_file php imghp opthp rechp PSF_scale geoms_init_flat geoms_opt_flat α_opt β_opt history datetime
+    if optimizer_state !== nothing
+        iteration = history[end].iteration
+        jldsave(joinpath(run_folder, "optimizer_state.jld2"); optimizer_state, iteration)
+    end
     CSV.write(joinpath(run_folder, "history.csv"), DataFrame(history))
 
     plot_geoms(geoms_opt_flat, php; savefile = "$(run_folder)/geoms_checkpoint.png")
@@ -338,6 +346,16 @@ function load_checkpoint_state(run_folder)
         α_opt = saved["α_opt"], β_opt = saved["β_opt"],
         history = saved["history"]
     )
+end
+
+# The Adam state saved alongside a checkpoint (save_optimization_state's optimizer_state), or
+# nothing if the run predates that or the file's iteration doesn't match the checkpoint's.
+function load_optimizer_state(run_folder, iteration)
+    file = joinpath(run_folder, "optimizer_state.jld2")
+    isfile(file) || return nothing
+    saved = JLD2.load(file)
+    saved["iteration"] == iteration || (@warn "optimizer_state.jld2 is from iteration $(saved["iteration"]), not the checkpoint's $iteration -- ignoring it"; return nothing)
+    saved["optimizer_state"]
 end
 
 # Regenerates the initial-vs-checkpoint comparison artifacts (geoms_comparison, PSFs, reconstruction)

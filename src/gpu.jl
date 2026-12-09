@@ -393,15 +393,23 @@ end
 # with each iteration's forward + backward pass done by gpu_outer_iteration. The history additionally
 # records the per-step timing breakdown (t_PSFs, t_reconstruct, t_minres, t_outer_grad, ...). `psf`:
 # either PSF backend (see gpu_outer_iteration's header).
+#
+# Resuming (resume_and_save_outer_optimization_gpu, src/gpu_run.jl): geoms/α/β are the checkpoint's,
+# start_iteration the one after it, history the checkpoint's history (continued, so the saved
+# history/plots cover the whole run), geoms_init_flat the original run's initial geoms (what
+# checkpoints record as geoms_init_flat), and optimizer_state the checkpoint's Adam state if it was
+# saved (otherwise Adam starts fresh). Checkpoints save the Adam state (optimizer_state.jld2).
 function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, psf, jhp::JobHyperParams, PSF_scale;
-    run_folder = nothing, datetime = now(), verbose = true)
+    run_folder = nothing, datetime = now(), verbose = true, start_iteration = 1, history = NamedTuple[],
+    geoms_init_flat = vec(geoms), optimizer_state = nothing)
     @unpack php, imghp, opthp, rechp = jhp
 
     model = (; geoms = copy(geoms), logα = [log(α)], logβ = [log(β)])
-    tree = Optimisers.setup(Optimisers.Adam(opthp.learning_rate), model)
-    history = NamedTuple[]
+    tree = optimizer_state === nothing ? Optimisers.setup(Optimisers.Adam(opthp.learning_rate), model) : optimizer_state
+    history = NamedTuple[history...]
+    start_iteration <= opthp.maxeval || error("start_iteration $start_iteration is past opthp.maxeval = $(opthp.maxeval)")
 
-    for iteration in 1:opthp.maxeval
+    for iteration in start_iteration:opthp.maxeval
         local out, α_cur, β_cur
         iteration_time = @elapsed begin
             object = get_object(imghp)
@@ -439,8 +447,9 @@ function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, psf, jhp::J
         verbose && @info "Iteration $iteration" entry.L entry.α entry.β entry.iteration_time entry.reconstruction_return_value entry.reconstruction_iterations entry.minres_converged entry.minres_iterations entry.n_active_T entry.n_active_z out.timings
 
         if run_folder !== nothing && (iteration % opthp.save_every == 0 || iteration == opthp.maxeval)
-            save_optimization_state(run_folder, php, imghp, opthp, rechp, PSF_scale, vec(geoms),
-                                     model.geoms, exp(model.logα[1]), exp(model.logβ[1]), history, datetime)
+            save_optimization_state(run_folder, php, imghp, opthp, rechp, PSF_scale, geoms_init_flat,
+                                     model.geoms, exp(model.logα[1]), exp(model.logβ[1]), history, datetime;
+                                     optimizer_state = tree)
             verbose && @info "Checkpointed at iteration $iteration" run_folder
         end
     end
