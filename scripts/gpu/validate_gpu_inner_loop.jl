@@ -78,7 +78,11 @@ test_object, test_noise = E.with_tuning_rng(php, imghp) do
     (E.get_object(imghp), E.generate_noise(imghp))
 end
 noisy_image = E.make_noisy_image_from_3D(test_object, fftPSFs, weights, test_noise, imghp.noise_type, plan_PSF, php, imghp)
-α, β = rechp.α_init, rechp.β_init
+# α/β as numbers: :tuned (baseline library) isn't resolved here, so timing/validation falls back to
+# the previous production values
+α = rechp.α_init isa Real ? rechp.α_init : 1e-7
+β = rechp.β_init isa Real ? rechp.β_init : 1e-12
+(rechp.α_init isa Real && rechp.β_init isa Real) || println("α_init/β_init = :tuned -- using α = $α, β = $β")
 Tb, zm = rechp.T_background, rechp.z_middle
 println("α = $α  β = $β")
 

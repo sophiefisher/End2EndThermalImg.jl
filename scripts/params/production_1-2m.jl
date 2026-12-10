@@ -1,8 +1,11 @@
 # Production hyperparameter set: 1-2 m depth range (previous).
 #
-# Same conventions as production_10-30cm.jl (see its header): defines php, imghp, opthp, rechp, jhp
-# on every process via @everywhere include(...), selected with E2E_PARAMS, e.g.
-#     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_1-2m.jl cluster_scripts/run_endtoend_opt.sh
+# Same conventions as production_10-30cm.jl (see its header): defines php, imghp, opthp, rechp,
+# tunehp, evalhp, jhp, selected with E2E_PARAMS, e.g.
+#     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_1-2m.jl cluster_scripts/run_endtoend_opt_gpu.sh
+# Baseline library setup folder: baselines/1-2m_fo40_z17_<hash>/. Reconstructions here take ~10-15 s
+# on a V100, so tuning one lens is roughly 1-1.5 h, and the end-of-run evaluation ~0.5 h of scoring
+# plus any tuning not already in the library.
 #
 # Based on the last state of scripts/endtoend_opt.jl before production moved to 10-30 cm (commit
 # 70375f8): freq_order = 20, geoms_init_type = "uniform", smoothness_order = Inf,
@@ -26,15 +29,20 @@
 #     random 0.49% / 0.09% / 0.06%, lens 0.61% / 0.15% / 0.08% -- ~4x per halving up to 17, then a
 #     ~0.05-0.08% floor, so 33 would double the cost for little gain. (The older 0.9-2.1 m studies,
 #     psf_zlen_2026-11-*, used smoothness_order = 3.0 and don't carry over.)
-#   - α_init/β_init = 1e-7/1e-12: originally from convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328
-#     (monochromatic-lens initial geoms, PSF range 0.9-2.1 m); re-checked for this exact set
-#     (uniform initial geoms, PSF range 1-2 m) in convergence_studies/alpha_beta_sweep_2026-12-03T20:05:20.411:
-#     the lowest L values lie along a β/α ≈ 1e-5 diagonal (best L = 0.1305 at 1e-4/1e-9), and
-#     1e-7/1e-12 sits on it at L = 0.1317 (431 inner iterations). With the uniform lens, L barely
-#     varies (~0.131-0.136 for any reasonable α/β), since the image carries little information.
+#   - Starting lens: UniformLens().
+#   - α_init/β_init = :tuned (the uniform lens's tuned values from the baseline library). Before
+#     that they were 1e-7/1e-12, from convergence_studies/alpha_beta_sweep_2026-11-24T19:31:35.328
+#     (monochromatic-lens initial geoms, PSF range 0.9-2.1 m), re-checked for this exact set
+#     (uniform initial geoms, PSF range 1-2 m) in convergence_studies/alpha_beta_sweep_2026-12-03T20:05:20.411
+#     and its GPU repeat: the lowest L values lie along a β/α ≈ 1e-5 diagonal (best L = 0.1305 at
+#     1e-4/1e-9), and 1e-7/1e-12 sits on it at L = 0.1317. With the uniform lens, L barely varies
+#     (~0.131-0.136 for any reasonable α/β), since the image carries little information -- so the
+#     library's tuning of the uniform lens may report "L nearly flat". The production run started
+#     from 1e-7/1e-12 (optdata/opt_2026-12-07T14:39:14.095) drifted to α ≈ 1.48e-7, β ≈ 1.56e-12 by
+#     iteration 850, still rising.
 
-α_init_default = 1e-7
-β_init_default = 1e-12
+α_init_default = :tuned
+β_init_default = :tuned
 _αβ_override = @isdefined(αβ_init_override) ? αβ_init_override : (nothing, nothing)
 
 php = PhysicsHyperParams(
@@ -69,7 +77,7 @@ imghp = ImagingHyperParams(
 )
 
 opthp = OptimizeHyperParams(
-    geoms_init_type = "uniform",
+    geoms_init = UniformLens(),   # starting lens (a lens spec, see src/prepare.jl)
     maxeval = 1000,        # see production_10-30cm.jl for the timing history behind this value
     learning_rate = 1e-3,
     save_every = 25
@@ -87,6 +95,29 @@ rechp = ReconstructionHyperParams(
     ftol_rel = 0.0,
     ftol_abs = 0.0,
     php = php
+)
+
+# α/β tuning of a lens in the baseline library -- same as production_10-30cm.jl (see there)
+tunehp = TuneHyperParams(
+    K = 6,
+    seed = 1,
+    α_range = (1e-10, 1e-2),
+    β_range = (1e-15, 1e-7),
+    points_per_decade = 0.5,
+    refine = :nelder_mead,
+    refine_maxeval = 40,
+    refine_xtol_log = 0.05
+)
+
+# end-of-run evaluation against the baselines -- same as production_10-30cm.jl (see there)
+evalhp = EvaluateHyperParams(
+    K = 24,
+    seed = 2,
+    baselines = [UniformLens(), MonochromaticLens()],
+    retune_final = true,
+    include_initial = true,
+    n_examples = 3,
+    example_objects = true
 )
 
 jhp = JobHyperParams(

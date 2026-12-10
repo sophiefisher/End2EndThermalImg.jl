@@ -72,7 +72,11 @@ pm1 = nothing; GC.gc(); CUDA.reclaim()
 @time pm = E.gpu_psf_model(surrogates, n2f_kernels, freqs, php, imghp, PSF_scale)
 gpu_mem()
 
-α, β = rechp.α_init, rechp.β_init
+# α/β as numbers: :tuned (baseline library) isn't resolved here, so timing/validation falls back to
+# the previous production values
+α = rechp.α_init isa Real ? rechp.α_init : 1e-7
+β = rechp.β_init isa Real ? rechp.β_init : 1e-12
+(rechp.α_init isa Real && rechp.β_init isa Real) || println("α_init/β_init = :tuned -- using α = $α, β = $β")
 println("α = $α  β = $β")
 
 # --- 0. validation against the CPU / Zygote code ---

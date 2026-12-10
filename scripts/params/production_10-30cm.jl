@@ -1,15 +1,26 @@
 # Production hyperparameter set: 10-30 cm depth range (current default).
 #
-# Defines php, imghp, opthp, rechp, jhp. Meant to be loaded on EVERY process, e.g.
-#     @everywhere include($(abspath("scripts/params/production_10-30cm.jl")))
-# by scripts/endtoend_opt.jl and scripts/test_reconstruction_alpha_beta.jl (selected there via the
-# E2E_PARAMS env var), so those scripts can't drift apart. Other parameter sets live alongside this
-# file (e.g. production_1-2m.jl); to change production settings, edit the set in use or add a
-# new file rather than copying this block into a script.
+# Defines php, imghp, opthp, rechp, jhp, plus tunehp and evalhp (GPU path). Selected with the
+# E2E_PARAMS env var by the GPU job scripts (scripts/gpu/endtoend_opt_gpu.jl, tune_baseline_gpu.jl,
+# evaluate_run_gpu.jl, ...) and the CPU ones (loaded on every process there via @everywhere include),
+# so they can't drift apart. Other parameter sets live alongside this file (e.g. production_1-2m.jl);
+# to change production settings, edit the set in use or add a new file rather than copying this
+# block into a script.
 #
 # α_init/β_init: α_init_default/β_init_default below, unless the caller defines a global
 # `αβ_init_override = (α, β)` before including this file (either entry `nothing` = use the default;
-# a Float64 or :auto overrides) -- that's how endtoend_opt.jl's E2E_ALPHA_INIT/E2E_BETA_INIT work.
+# a number or :tuned overrides) -- that's how endtoend_opt_gpu.jl's E2E_ALPHA_INIT/E2E_BETA_INIT work.
+# :tuned = the starting lens's α/β tuned in the baseline library (src/gpu_baselines.jl) with tunehp
+# below -- GPU path only (the CPU path needs numbers, or its own :auto).
+#
+# Baseline library (GPU path): with these settings, everything below lives in one setup folder,
+# baselines/10-30cm_fo40_z65_<hash>/, with PSF_scale from the uniform lens. Rough costs on one V100
+# (reconstructions ~20-40 s each here):
+#   - tuning one lens (tunehp: 25-point sweep + up to 40 Nelder-Mead steps, 6 draws each): ~2-4 h
+#   - designing the monochromatic lens (2000 iterations): ~15 min
+#   - end-of-run evaluation (evalhp): ~1.5 h of test-set scoring, plus tuning any baseline not yet in
+#     the library and re-tuning the final lens (~2-4 h each). Tuning the baselines beforehand
+#     (cluster_scripts/run_tune_baseline_gpu.sh) keeps this off the end-to-end job.
 #
 # Choices specific to this set:
 #   - PSF and object z-range 10-30 cm, z_middle at the midpoint (20 cm). Both lie within
@@ -31,12 +42,15 @@
 #     14.2 s, minres ~56 s, reconstruction 20-40 s) -> ~33-38 h per 1000 iterations; GPU memory
 #     nearly full (the run completed without running out). The end-of-run / checkpoint PSF-grid
 #     plots (41 x 65 panels) take ~6-7 min each.
-#   - geoms_init_type = "uniform".
-#   - α_init/β_init defaults are carried over from the 1-2 m set (1e-7/1e-12, tuned at 0.9-2.1 m) as placeholders
-#     only -- not yet tuned for this range (scripts/test_reconstruction_alpha_beta.jl sweep pending).
+#   - Starting lens: UniformLens(). (MonochromaticLens() would start from the monochromatic lens
+#     focused at the centre depth, 20 cm -- designed into the library on first use.)
+#   - α_init/β_init = :tuned. Before the baseline library these were 1e-7/1e-12 placeholders carried
+#     over from the 1-2 m set. Note: the old single-draw gradient pre-optimization found L almost
+#     flat in α/β at the uniform lens here (job 6410282: L = 0.18628 for every evaluation), so the
+#     uniform lens's tuning may report "L nearly flat" -- α/β barely matter until the lens focuses.
 
-α_init_default = 1e-7
-β_init_default = 1e-12
+α_init_default = :tuned
+β_init_default = :tuned
 _αβ_override = @isdefined(αβ_init_override) ? αβ_init_override : (nothing, nothing)
 
 php = PhysicsHyperParams(
@@ -73,7 +87,7 @@ imghp = ImagingHyperParams(
 )
 
 opthp = OptimizeHyperParams(
-    geoms_init_type = "uniform",
+    geoms_init = UniformLens(),   # starting lens (a lens spec, see src/prepare.jl)
     maxeval = 1000,        # outer (geoms, α, β) iterations. An earlier calibration (job
                             # 6237610) estimated ~290s/iteration, but the actual production run
                             # at that estimate (job 6238983, :auto-resolved α/β stuck near
@@ -105,6 +119,29 @@ rechp = ReconstructionHyperParams(
     ftol_rel = 0.0,
     ftol_abs = 0.0,
     php = php
+)
+
+# α/β tuning of a lens in the baseline library (every field is part of the tuning cache key)
+tunehp = TuneHyperParams(
+    K = 6,                          # tuning-set draws; score = mean L over them
+    seed = 1,
+    α_range = (1e-10, 1e-2),        # broad sweep, log-spaced; also the refinement's bounds
+    β_range = (1e-15, 1e-7),
+    points_per_decade = 0.5,        # one point every 2 decades -> 5 × 5 grid
+    refine = :nelder_mead,          # derivative-free, in log10 α / log10 β, from the best grid point
+    refine_maxeval = 40,
+    refine_xtol_log = 0.05          # stop when steps change α, β by < ~5%
+)
+
+# end-of-run evaluation against the baselines (not part of any cache key)
+evalhp = EvaluateHyperParams(
+    K = 24,                         # test-set draws, the same for every category
+    seed = 2,                       # separate from the tuning set
+    baselines = [UniformLens(), MonochromaticLens()],
+    retune_final = true,            # also score the final lens with re-tuned α/β
+    include_initial = true,         # and the starting point, if it differs from every baseline
+    n_examples = 3,                 # test draws shown as reconstruction comparisons (+ MIT, Gaussian)
+    example_objects = true
 )
 
 jhp = JobHyperParams(
