@@ -86,8 +86,12 @@ function design_monochromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", 
     verbose && @info "Done designing monochromatic lens (GPU)" seconds = round(t, digits = 1)
     verbose && @info "Optimization results" objective_opt return_value
 
+    # the settings that determine the design, so find_matching_monochromatic_design can match on
+    # them (designs saved before this have none, and only match lookups that don't ask for settings)
+    design_settings = (; geoms_init_type, xtol_rel, maxeval, target_objective)
+    design_seconds = t
     results_file = joinpath(run_folder, "results.jld2")
-    @save results_file objective_opt geoms_opt_flat return_value objective_history center_freq center_zcoord datetime php imghp PSF_scale
+    @save results_file objective_opt geoms_opt_flat return_value objective_history center_freq center_zcoord datetime php imghp PSF_scale design_settings design_seconds
     device === CuArray && _write_backend_note(run_folder)
     plot_geoms(geoms_opt_flat, php; savefile = "$(run_folder)/geoms.png")
     plot_objective_function_history(objective_history; savefile = "$(run_folder)/objective_history.png")
@@ -115,5 +119,5 @@ function design_monochromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", 
     end
 
     verbose && @info "Saved results" file=results_file
-    (; results_file, objective_opt, geoms_opt_flat, return_value, objective_history, PSF_scale)
+    (; results_file, run_folder, objective_opt, geoms_opt_flat, return_value, objective_history, PSF_scale, design_settings)
 end

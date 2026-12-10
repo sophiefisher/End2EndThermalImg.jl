@@ -383,6 +383,21 @@ function ReconstructionHyperParams(;
 end
 
 
+# α/β tuning of a lens for the baseline library (src/gpu_baselines.jl): a broad log-spaced sweep
+# over (α, β), then a derivative-free refinement around the best sweep point, both scoring the mean
+# reconstruction error L over a fixed, seeded tuning set of K (object, noise) draws. Every field is
+# part of the tuning cache key -- changing any of them re-tunes (into a new tuning folder).
+@with_kw struct TuneHyperParams
+    K::Int = 6                                       # tuning-set size; score = mean L over these draws
+    seed::Int = 1                                    # which draws make up the tuning set
+    α_range::Tuple{Float64, Float64} = (1e-10, 1e-2) # sweep bounds (also the refinement's bounds)
+    β_range::Tuple{Float64, Float64} = (1e-15, 1e-7)
+    points_per_decade::Float64 = 0.5                 # sweep density: 0.5 = one point every 2 decades
+    refine::Symbol = :nelder_mead                    # :nelder_mead (in log10 α, log10 β) or :none
+    refine_maxeval::Int = 40                         # refinement evaluations (each = K reconstructions)
+    refine_xtol_log::Float64 = 0.05                  # stop when steps change α, β by < ~5%
+end
+
 @with_kw struct JobHyperParams
     php::PhysicsHyperParams
     imghp::ImagingHyperParams

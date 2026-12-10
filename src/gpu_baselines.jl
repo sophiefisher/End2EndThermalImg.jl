@@ -1,0 +1,578 @@
+# Baseline library: lenses with their tuned regularization weights (α, β), cached on disk so a
+# lens is designed and tuned once per physical setup and reused by every job that needs it (the
+# end-to-end job's starting point, the end-of-run evaluation, standalone tuning jobs).
+#
+#   baselines/                                   one library per clone (cwd), not in git
+#     index.csv                                  one row per setup
+#     <label>_<hash>/                            SETUP: php, imghp, rechp except α_init/β_init
+#       setup.txt                                  (+ BASELINE_CACHE_VERSION); label e.g. 10-30cm_fo40_z65
+#       psf_scale.jld2, psf_scale.txt            PSF_scale from the uniform lens, used for every lens
+#       <kind>_<geoms hash>/                     LENS: e.g. uniform_7b21d4aa, monochromatic_e18c22f0
+#         lens.txt, lens.jld2                    spec (if any), geoms hash, source, design history
+#         geoms.jld2, geoms.png, design_objective_history.png, PSFs_mosaic_{raw,normalized}.png
+#         COMPLETE
+#         tune_K<K>_seed<seed>_<hash>/           TUNING: all of TuneHyperParams
+#           tune.txt, sweep.csv, refine.csv, sweep_heatmap.png, refine_history.png,
+#           result.txt, result.jld2, reconstruction_<k>.png, COMPLETE
+#
+# Keys are hashes of plain-text parameter listings (write_param_lines, FNV-1a -- the same scheme as
+# tuning_seed), so the same parameters always give the same folder names, on any machine.
+#
+# Lenses with a spec (UniformLens(), MonochromaticLens()) are found by their spec text, library
+# first: a later request never redesigns a lens the library already has, even if inversedesign/ is
+# empty. Lenses without a spec (e.g. an end-to-end result) are found by their geoms hash.
+#
+# An entry counts only once its COMPLETE marker exists (written last); a folder without one is a
+# leftover from a cancelled job and is rebuilt. Concurrent jobs coordinate through lock
+# directories (mkdir is atomic): the second job waits, then finds the first one's result.
+#
+# `g`: the NamedTuple from gpu_setup.
+
+# Bump to invalidate every cached setup (and so every lens and tuning under it), e.g. after a
+# physics/reconstruction code change that changes results.
+const BASELINE_CACHE_VERSION = 1
+
+baselines_root() = "baselines"
+
+# ---------------------------------------------------------------------------------------------
+# lens specs
+
+abstract type AbstractLensSpec end
+
+"Uniform lens: every pillar at the midpoint of the pillar-width range."
+struct UniformLens <: AbstractLensSpec end
+
+"""
+Monochromatic lens: maximizes the centre PSF pixel at the centre frequency and centre PSF depth
+(design_monochromatic_lens_gpu, LD_MMA from a uniform lens). maxeval / xtol_rel are the design's
+stopping criteria; a different value is a different lens (its own library entry).
+"""
+@with_kw struct MonochromaticLens <: AbstractLensSpec
+    maxeval::Int = 2000
+    xtol_rel::Float64 = 1e-8
+end
+
+lens_kind(::UniformLens) = "uniform"
+lens_kind(::MonochromaticLens) = "monochromatic"
+
+# Full, explicit description of the lens a spec produces in this setup -- every setting written
+# out (not "default"), so a change in a default is a different spec. Matched as text.
+lens_spec_text(::UniformLens, php, imghp) =
+    "spec = UniformLens()\npillar_width_μm = $((php.pillar_width_lb_μm + php.pillar_width_ub_μm) / 2)\n"
+
+function lens_spec_text(s::MonochromaticLens, php, imghp)
+    zcoords = get_PSF_zcoords(imghp)
+    freqs = get_freq_chebpoints(php)
+    zc = zcoords[cld(length(zcoords), 2)] * php.wavcen
+    fc = freqs[cld(length(freqs), 2)]
+    "spec = MonochromaticLens()\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\n" *
+    "design_start = uniform\ntarget_objective = 1.0\n" *
+    "wavelength_μm = $(php.wavcen / fc) (centre frequency)\nfocus_depth_μm = $zc (centre PSF depth)\n"
+end
+
+# Geoms for a spec, NOT via the library: (; geoms, source, design) where design is nothing or
+# (; objective_history, return_value, run_folder).
+lens_geoms(::UniformLens, php, imghp; kwargs...) =
+    (; geoms = initialize_geoms(php, "uniform"), source = "initialize_geoms(php, \"uniform\")", design = nothing)
+
+function lens_geoms(s::MonochromaticLens, php, imghp; device = CuArray, force_redesign = false, verbose = true)
+    settings = (; geoms_init_type = "uniform", xtol_rel = s.xtol_rel, maxeval = s.maxeval, target_objective = 1.0)
+    match = force_redesign ? nothing : find_matching_monochromatic_design(php, imghp; design_settings = settings)
+    if match === nothing
+        verbose && @info "No matching monochromatic design in inversedesign/; designing one" s.maxeval s.xtol_rel
+        out = design_monochromatic_lens_gpu(php, imghp; xtol_rel = s.xtol_rel, maxeval = s.maxeval, device, verbose)
+        match = out.run_folder
+    else
+        verbose && @info "Using monochromatic design from inversedesign/" match
+    end
+    saved = JLD2.load(joinpath(match, "results.jld2"))
+    (; geoms = unflatten_square_matrix(saved["geoms_opt_flat"]), source = match,
+       design = (; objective_history = saved["objective_history"], return_value = saved["return_value"], run_folder = match))
+end
+
+# ---------------------------------------------------------------------------------------------
+# hashing, locks, small file helpers
+
+function _fnv1a64_bytes(bytes)
+    h = 0xcbf29ce484222325
+    @inbounds for b in bytes
+        h = (h ⊻ b) * 0x00000100000001b3
+    end
+    h
+end
+_hash8(s::AbstractString) = string(_fnv1a64_bytes(codeunits(s)); base = 16, pad = 16)[1:8]
+_hash8(A::AbstractArray{Float64}) = string(_fnv1a64_bytes(reinterpret(UInt8, vec(collect(A)))); base = 16, pad = 16)[1:8]
+
+_complete(dir) = isfile(joinpath(dir, "COMPLETE"))
+_mark_complete(dir) = write(joinpath(dir, "COMPLETE"), "$(now())\n")
+
+# write via a temporary file + rename, so a reader never sees a half-written file
+function _atomic_write(path, content)
+    tmp = path * ".tmp_$(getpid())"
+    write(tmp, content)
+    mv(tmp, path; force = true)
+end
+
+_owner_text() = "host = $(gethostname())\npid = $(getpid())\nslurm_job_id = $(get(ENV, "SLURM_JOB_ID", "none"))\nstarted = $(now())\n"
+
+# A lock held longer than this without a heartbeat (lockdir/heartbeat mtime) is taken to be left behind by a
+# cancelled job. Holders heartbeat at least every reconstruction; the longest unheartbeated step is
+# a lens design (~15 min for 2000 iterations at 10-30 cm), so this is generous.
+const LIBRARY_LOCK_STALE_SECONDS = 2 * 3600.0
+
+# Runs f(heartbeat) while holding the lock directory `lockdir`. If another job holds it, waits
+# (polling) until it's released or goes stale. Callers re-check for a COMPLETE result inside f,
+# since the previous holder has usually just produced it.
+function with_library_lock(f, lockdir; poll = 30.0, stale = LIBRARY_LOCK_STALE_SECONDS, verbose = true)
+    announced = false
+    while true
+        acquired = try
+            mkdir(lockdir); true
+        catch err
+            isdir(lockdir) || rethrow()
+            false
+        end
+        acquired && break
+        age = time() - max(mtime(lockdir), mtime(joinpath(lockdir, "heartbeat")))   # mtime = 0 if missing
+        if age > stale
+            @warn "Removing stale library lock (no heartbeat for $(round(age / 60, digits = 1)) min)" lockdir
+            rm(lockdir; recursive = true, force = true)
+            continue
+        end
+        if verbose && !announced
+            owner = isfile(joinpath(lockdir, "owner.txt")) ? replace(read(joinpath(lockdir, "owner.txt"), String), "\n" => "; ") : "unknown"
+            @info "Waiting for another job's library lock" lockdir owner
+            announced = true
+        end
+        sleep(poll)
+    end
+    write(joinpath(lockdir, "owner.txt"), _owner_text())
+    heartbeat() = (touch(joinpath(lockdir, "heartbeat")); nothing)
+    heartbeat()
+    try
+        f(heartbeat)
+    finally
+        rm(lockdir; recursive = true, force = true)
+    end
+end
+
+# ---------------------------------------------------------------------------------------------
+# setup
+
+function setup_key_text(php, imghp, rechp)
+    io = IOBuffer()
+    println(io, "baseline_cache_version = ", BASELINE_CACHE_VERSION)
+    write_param_lines(io, :php, php)
+    write_param_lines(io, :imghp, imghp)
+    println(io, "rechp (all fields except α_init, β_init):")
+    for f in fieldnames(typeof(rechp))
+        f in (:α_init, :β_init) && continue
+        write_param_lines(io, f, getfield(rechp, f); indent = "  ")
+    end
+    println(io, "PSF_scale reference = uniform lens, gpu_choose_PSF_scale!")
+    String(take!(io))
+end
+
+_short(x) = (s = string(round(x, sigdigits = 3)); endswith(s, ".0") ? s[1:end-2] : s)
+
+function setup_label(php, imghp)
+    near_μm, far_μm = -imghp.PSF_zub_μm, -imghp.PSF_zlb_μm
+    dist = far_μm >= 1e6 ? "$(_short(near_μm / 1e6))-$(_short(far_μm / 1e6))m" : "$(_short(near_μm / 1e4))-$(_short(far_μm / 1e4))cm"
+    "$(dist)_fo$(php.freq_order)_z$(imghp.PSF_zlen)"
+end
+
+"""
+    baseline_setup(g, php, imghp, rechp; root = baselines_root(), verbose = true)
+
+Finds or creates this setup's folder, and its PSF_scale (from the uniform lens, computed once and
+saved). Sets that PSF_scale on g's PSF model. Returns (; dir, label, key_text, PSF_scale).
+"""
+function baseline_setup(g, php, imghp, rechp; root = baselines_root(), verbose = true)
+    mkpath(root)
+    key_text = setup_key_text(php, imghp, rechp)
+    label = setup_label(php, imghp)
+    dir = joinpath(root, "$(label)_$(_hash8(key_text))")
+    if !isdir(dir)
+        with_library_lock(joinpath(root, ".lock_index"); verbose) do _
+            isdir(dir) && return
+            mkdir(dir)
+            _atomic_write(joinpath(dir, "setup.txt"), key_text)
+            index = joinpath(root, "index.csv")
+            isfile(index) || write(index, "setup,created,lambda_um,freq_order,distance,PSF_zlen,objN,imgN,noise\n")
+            open(index, "a") do io
+                println(io, join((basename(dir), now(), "$(php.λlb_μm)-$(php.λub_μm)", php.freq_order,
+                    "$(-imghp.PSF_zub_μm)-$(-imghp.PSF_zlb_μm)um", imghp.PSF_zlen, imghp.objN, imghp.imgN,
+                    replace(string(imghp.noise_type), "," => ";")), ","))
+            end
+            verbose && @info "Created baseline setup" dir
+        end
+    end
+    isfile(joinpath(dir, "setup.txt")) || _atomic_write(joinpath(dir, "setup.txt"), key_text)
+
+    scale_file = joinpath(dir, "psf_scale.jld2")
+    if !isfile(scale_file)
+        with_library_lock(joinpath(dir, ".lock_psf_scale"); verbose) do _
+            isfile(scale_file) && return
+            verbose && @info "Computing the setup's PSF_scale from the uniform lens"
+            PSF_scale, mean_reference = gpu_choose_PSF_scale!(g, initialize_geoms(php, "uniform"), php, imghp)
+            _atomic_write(joinpath(dir, "psf_scale.txt"),
+                "PSF_scale = $PSF_scale\nchosen from the uniform lens: mean(image) of the seeded reference object = 1 (gpu_choose_PSF_scale!)\n" *
+                "mean(image) at PSF_scale = 1: $mean_reference\ncomputed $(now())\n")
+            tmp = scale_file * ".tmp_$(getpid())"
+            jldsave(tmp; PSF_scale, mean_reference)
+            mv(tmp, scale_file; force = true)
+        end
+    end
+    PSF_scale = JLD2.load(scale_file, "PSF_scale")
+    gpu_set_PSF_scale!(g.pm, PSF_scale)
+    verbose && @info "Baseline setup" dir PSF_scale
+    (; dir, label, key_text, PSF_scale)
+end
+
+# ---------------------------------------------------------------------------------------------
+# lenses
+
+_load_lens(dir) = (saved = JLD2.load(joinpath(dir, "lens.jld2"));
+    (; dir, geoms = unflatten_square_matrix(JLD2.load(joinpath(dir, "geoms.jld2"), "geoms_flat")),
+       geoms_hash = saved["geoms_hash"], spec_text = saved["spec_text"], kind = saved["kind"], source = saved["source"]))
+
+# most recently created COMPLETE lens folder whose spec text matches
+function _find_lens_by_spec(setup_dir, spec_text)
+    best, best_time = nothing, ""
+    for name in readdir(setup_dir)
+        d = joinpath(setup_dir, name)
+        (isdir(d) && _complete(d) && isfile(joinpath(d, "lens.jld2"))) || continue
+        saved = JLD2.load(joinpath(d, "lens.jld2"))
+        saved["spec_text"] == spec_text || continue
+        if string(saved["created"]) > best_time
+            best, best_time = d, string(saved["created"])
+        end
+    end
+    best
+end
+
+function _find_lens_by_hash(setup_dir, geoms_hash)
+    for name in readdir(setup_dir)
+        d = joinpath(setup_dir, name)
+        isdir(d) && endswith(name, "_" * geoms_hash) && _complete(d) && return d
+    end
+    nothing
+end
+
+# Writes a lens folder (geoms, description, plots at the setup's PSF_scale) and marks it COMPLETE.
+# Leaves g's kernels at these geoms.
+function _create_lens_entry(setup, g, geoms, php, imghp; kind, spec_text, source, design = nothing, verbose = true)
+    geoms_hash = _hash8(geoms)
+    dir = joinpath(setup.dir, "$(kind)_$(geoms_hash)")
+    if _complete(dir)
+        verbose && @info "Lens entry already exists (identical geoms)" dir
+        return _load_lens(dir)
+    end
+    isdir(dir) && rm(dir; recursive = true)       # leftover from a cancelled job
+    mkdir(dir)
+    created = now()
+    geoms_flat = vec(collect(geoms))
+    jldsave(joinpath(dir, "geoms.jld2"); geoms_flat)
+    design_history = design === nothing ? Float64[] : design.objective_history
+    design_return_value = design === nothing ? "" : string(design.return_value)
+    jldsave(joinpath(dir, "lens.jld2"); kind, spec_text, geoms_hash, source, created, design_history, design_return_value)
+    open(joinpath(dir, "lens.txt"), "w") do io
+        println(io, "kind = ", kind)
+        println(io, "geoms_hash = ", geoms_hash)
+        println(io, "source = ", source)
+        println(io, "created = ", created)
+        if design !== nothing
+            println(io, "design: ", length(design.objective_history), " evaluations, return value ", design.return_value,
+                    ", final objective ", isempty(design.objective_history) ? NaN : design.objective_history[end])
+        end
+        println(io, isempty(spec_text) ? "spec: none (found by geoms hash)" : "spec:\n" * spec_text)
+    end
+    plot_geoms(geoms_flat, php; savefile = joinpath(dir, "geoms.png"))
+    isempty(design_history) || plot_objective_function_history(design_history; savefile = joinpath(dir, "design_objective_history.png"))
+    gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
+    PSFs = gpu_PSFs_at(g, geoms)
+    for normalize in (false, true)
+        plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; normalize,
+            title = "$kind lens ($geoms_hash), PSF_scale = $(round(setup.PSF_scale, sigdigits = 4)), " *
+                    (normalize ? "each PSF divided by its total" : "raw"),
+            savefile = joinpath(dir, "PSFs_mosaic_$(normalize ? "normalized" : "raw").png"))
+    end
+    _mark_complete(dir)
+    verbose && @info "Created lens entry" dir
+    _load_lens(dir)
+end
+
+"""
+    library_lens(setup, spec::AbstractLensSpec, g, php, imghp; force_redesign = false, device, verbose)
+    library_lens(setup, geoms::AbstractMatrix, g, php, imghp; kind, source, verbose)
+
+The library entry for a lens: (; dir, geoms, geoms_hash, spec_text, kind, source). With a spec:
+the library's entry made from that spec if there is one (newest first); otherwise the geoms from
+lens_geoms (inversedesign/ or a new design), added as a new entry. force_redesign = true designs
+anew and adds another entry (which later lookups then prefer). With geoms: found by hash, or added.
+"""
+function library_lens(setup, spec::AbstractLensSpec, g, php, imghp; force_redesign = false, device = CuArray, verbose = true)
+    spec_text = lens_spec_text(spec, php, imghp)
+    if !force_redesign
+        hit = _find_lens_by_spec(setup.dir, spec_text)
+        if hit !== nothing
+            verbose && @info "Library hit: lens found by spec" hit
+            return _load_lens(hit)
+        end
+    end
+    with_library_lock(joinpath(setup.dir, ".lock_spec_$(_hash8(spec_text))"); verbose) do heartbeat
+        if !force_redesign
+            hit = _find_lens_by_spec(setup.dir, spec_text)
+            hit === nothing || return _load_lens(hit)
+        end
+        lg = lens_geoms(spec, php, imghp; device, force_redesign, verbose)
+        heartbeat()
+        _create_lens_entry(setup, g, lg.geoms, php, imghp; kind = lens_kind(spec), spec_text, source = lg.source, design = lg.design, verbose)
+    end
+end
+
+function library_lens(setup, geoms::AbstractMatrix, g, php, imghp; kind, source, verbose = true)
+    h = _hash8(geoms)
+    hit = _find_lens_by_hash(setup.dir, h)
+    hit === nothing || return _load_lens(hit)
+    with_library_lock(joinpath(setup.dir, ".lock_geoms_$h"); verbose) do _
+        hit = _find_lens_by_hash(setup.dir, h)
+        hit === nothing || return _load_lens(hit)
+        _create_lens_entry(setup, g, geoms, php, imghp; kind, spec_text = "", source, verbose)
+    end
+end
+
+# ---------------------------------------------------------------------------------------------
+# tuning
+
+function tune_key_text(tunehp::TuneHyperParams)
+    io = IOBuffer()
+    write_param_lines(io, :tunehp, tunehp)
+    String(take!(io))
+end
+tune_folder_name(tunehp::TuneHyperParams) = "tune_K$(tunehp.K)_seed$(tunehp.seed)_$(_hash8(tune_key_text(tunehp)))"
+
+# A fixed, seeded set of K (object, noise) draws: a deterministic function of (imghp, seed, tag),
+# with the global RNG restored afterwards. The first k draws are the same for any K >= k.
+function seeded_draws(imghp, K, seed, tag)
+    saved_rng = copy(Random.default_rng())
+    Random.seed!(_fnv1a64_bytes(codeunits("baseline $tag set\nseed = $seed\n")))
+    try
+        [(get_object(imghp), generate_noise(imghp)) for _ in 1:K]
+    finally
+        copy!(Random.default_rng(), saved_rng)
+    end
+end
+tuning_set(imghp, tunehp::TuneHyperParams) = seeded_draws(imghp, tunehp.K, tunehp.seed, "tuning")
+
+_L_parts(object, object_opt) = (sum(abs2, object.Tmap .- object_opt.Tmap) / sum(abs2, object.Tmap),
+                                sum(abs2, object.zmap .- object_opt.zmap) / sum(abs2, object.zmap))
+
+# Reconstructs each draw at (α, β) with the kernels currently loaded in gim; per-draw errors.
+function score_αβ(gim, draws, noisy_images, α, β, jhp; heartbeat = () -> nothing)
+    n = length(draws)
+    L_T, L_z, iters, rv = zeros(n), zeros(n), zeros(Int, n), Vector{String}(undef, n)
+    results = Vector{Any}(undef, n)
+    t = @elapsed for k in 1:n
+        r = gpu_reconstruct_Tmap_and_zmap(gim, noisy_images[k], α, β, jhp; objective_scale = :auto)
+        L_T[k], L_z[k] = _L_parts(draws[k][1], r.object_opt)
+        iters[k] = length(r.objective_history)
+        rv[k] = string(r.return_value)
+        results[k] = r
+        heartbeat()
+    end
+    L = L_T .+ L_z
+    (; α, β, L, L_T, L_z, mean_L = mean(L), iters, return_values = rv, time_s = t, results)
+end
+
+_row(stage, s) = merge((; stage, α = s.α, β = s.β, mean_L = s.mean_L, std_L = length(s.L) > 1 ? std(s.L) : 0.0,
+                          mean_L_T = mean(s.L_T), mean_L_z = mean(s.L_z),
+                          mean_reconstruction_iterations = mean(s.iters), max_reconstruction_iterations = maximum(s.iters),
+                          n_maxeval_reached = count(==("MAXEVAL_REACHED"), s.return_values), time_s = s.time_s),
+                       NamedTuple{Tuple(Symbol("L_$k") for k in eachindex(s.L))}(Tuple(s.L)))
+
+_log_grid(bounds, ppd) = (n = max(2, round(Int, log10(bounds[2] / bounds[1]) * ppd) + 1);
+                          exp10.(range(log10(bounds[1]), log10(bounds[2]), length = n)))
+
+"""
+    library_tuning(setup, lens, tunehp, g, jhp; verbose = true)
+
+The tuned (α, β) of a library lens: cached in lens.dir/tune_K.._seed.._<hash>/, or computed (broad
+sweep, then Nelder-Mead refinement in log10 α, log10 β, scoring mean L over the tuning set) and
+saved. Returns (; dir, α, β, mean_L, warnings, ...). Leaves g's kernels at the lens's geoms.
+"""
+function library_tuning(setup, lens, tunehp::TuneHyperParams, g, jhp; verbose = true)
+    tdir = joinpath(lens.dir, tune_folder_name(tunehp))
+    if _complete(tdir)
+        verbose && @info "Library hit: tuning found" tdir
+        return _load_tuning(tdir)
+    end
+    with_library_lock(tdir * ".lock"; verbose) do heartbeat
+        _complete(tdir) && return _load_tuning(tdir)
+        isdir(tdir) && rm(tdir; recursive = true)      # leftover from a cancelled job
+        mkdir(tdir)
+        _tune_lens!(tdir, setup, lens, tunehp, g, jhp, heartbeat; verbose)
+        _load_tuning(tdir)
+    end
+end
+
+function _load_tuning(tdir)
+    r = JLD2.load(joinpath(tdir, "result.jld2"))
+    (; dir = tdir, α = r["α"], β = r["β"], mean_L = r["mean_L"], L = r["L"], warnings = r["warnings"], rows = r["rows"])
+end
+
+function _tune_lens!(tdir, setup, lens, tunehp, g, jhp, heartbeat; verbose = true)
+    @unpack php, imghp = jhp
+    t_start = time()
+    gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
+    gpu_compute_fftPSFs!(g.pm, g.gim, lens.geoms)
+    draws = tuning_set(imghp, tunehp)
+    noisy = [gpu_make_noisy_image(g.gim, o, n, imghp.noise_type) for (o, n) in draws]
+
+    rows = NamedTuple[]
+    scored = Dict{Tuple{Float64, Float64}, Any}()
+    function evaluate(α, β, stage)
+        key = (α, β)
+        haskey(scored, key) && return scored[key].mean_L
+        s = score_αβ(g.gim, draws, noisy, α, β, jhp; heartbeat)
+        scored[key] = s
+        push!(rows, _row(stage, s))
+        verbose && @info "tuning $(lens.kind) [$stage $(length(rows))]" α β mean_L = round(s.mean_L, sigdigits = 5) time_s = round(s.time_s, digits = 1) max_iters = maximum(s.iters)
+        isfinite(s.mean_L) ? s.mean_L : Inf
+    end
+
+    # broad sweep
+    αs, βs = _log_grid(tunehp.α_range, tunehp.points_per_decade), _log_grid(tunehp.β_range, tunehp.points_per_decade)
+    Lgrid = [evaluate(α, β, "sweep") for β in βs, α in αs]          # rows β, columns α
+    ib, ia = Tuple(argmin(Lgrid))
+    sweep_best = (αs[ia], βs[ib])
+    edge = ia in (1, length(αs)) || ib in (1, length(βs))
+    finite = filter(isfinite, Lgrid)
+    flat_range = isempty(finite) ? NaN : (maximum(finite) - minimum(finite)) / minimum(finite)
+
+    # refinement around the best sweep point
+    refine_path = Tuple{Float64, Float64}[]
+    refine_return = "none"
+    if tunehp.refine == :nelder_mead
+        lo = [log10(tunehp.α_range[1]), log10(tunehp.β_range[1])]
+        hi = [log10(tunehp.α_range[2]), log10(tunehp.β_range[2])]
+        opt = Opt(:LN_NELDERMEAD, 2)
+        opt.lower_bounds, opt.upper_bounds = lo, hi
+        opt.min_objective = (x, grad) -> (push!(refine_path, (exp10(x[1]), exp10(x[2]))); evaluate(exp10(x[1]), exp10(x[2]), "refine"))
+        opt.maxeval = tunehp.refine_maxeval
+        opt.xtol_abs = fill(tunehp.refine_xtol_log / log(10), 2)    # relative step in α, β -> decades
+        step = 0.5 / tunehp.points_per_decade                       # half the sweep spacing, in decades
+        initial_step!(opt, [step, step])
+        _, _, ret = NLopt.optimize(opt, [log10(sweep_best[1]), log10(sweep_best[2])])
+        refine_return = string(ret)
+    elseif tunehp.refine != :none
+        error("TuneHyperParams.refine = $(tunehp.refine): expected :nelder_mead or :none")
+    end
+
+    # result: the best of everything evaluated
+    best_key = argmin(k -> (m = scored[k].mean_L; isfinite(m) ? m : Inf), collect(keys(scored)))
+    best = scored[best_key]
+    α, β = best.α, best.β
+    tol = tunehp.refine_xtol_log
+    at_bound = any(abs(log(α / b)) < tol for b in tunehp.α_range) || any(abs(log(β / b)) < tol for b in tunehp.β_range)
+    warnings = String[]
+    (edge || at_bound) && push!(warnings, "best point on the edge of the sweep range -- widen α_range / β_range " *
+        "(sweep best α = $(sweep_best[1]), β = $(sweep_best[2]); chosen α = $α, β = $β)")
+    flat_range < 0.01 && push!(warnings, "L nearly flat across the sweep (max/min - 1 = $(round(100 * flat_range, sigdigits = 2))%): " *
+        "α and β barely matter for this lens")
+
+    # outputs
+    sweep_rows = filter(r -> r.stage == "sweep", rows)
+    refine_rows = filter(r -> r.stage == "refine", rows)
+    CSV.write(joinpath(tdir, "sweep.csv"), DataFrame(sweep_rows))
+    isempty(refine_rows) || CSV.write(joinpath(tdir, "refine.csv"), DataFrame(refine_rows))
+    _plot_sweep_heatmap(αs, βs, Lgrid, refine_path, (α, β), joinpath(tdir, "sweep_heatmap.png"); title = "$(lens.kind) lens ($(lens.geoms_hash))")
+    isempty(refine_rows) || _plot_refine_history([r.mean_L for r in refine_rows], minimum(Lgrid), joinpath(tdir, "refine_history.png"))
+    for k in 1:min(2, length(draws))
+        object, noise = draws[k]
+        r = best.results[k]
+        plot_reconstruction_results(object, r.object_opt, noisy[k], gpu_make_image(g.gim, r.object_opt);
+            extra_title = "$(lens.kind) lens, tuning draw $k, α = $(round(α, sigdigits = 4)), β = $(round(β, sigdigits = 4)): L = $(round(best.L[k], sigdigits = 4))",
+            savefile = joinpath(tdir, "reconstruction_$k.png"))
+    end
+    elapsed = time() - t_start
+    mean_L, L = best.mean_L, best.L
+    jldsave(joinpath(tdir, "result.jld2"); α, β, mean_L, L, L_T = best.L_T, L_z = best.L_z, warnings, rows,
+            sweep_α = αs, sweep_β = βs, sweep_mean_L = Lgrid, refine_path, refine_return, tunehp_text = tune_key_text(tunehp),
+            PSF_scale = setup.PSF_scale, geoms_hash = lens.geoms_hash, elapsed_s = elapsed)
+    open(joinpath(tdir, "result.txt"), "w") do io
+        println(io, "α = $α\nβ = $β")
+        println(io, "mean L = $(mean_L)  (std over the $(length(L)) tuning draws $(length(L) > 1 ? std(L) : 0.0))")
+        println(io, "mean L_T = $(mean(best.L_T)), mean L_z = $(mean(best.L_z))")
+        println(io, "per-draw L = ", L)
+        println(io, "best sweep point: α = $(sweep_best[1]), β = $(sweep_best[2]), mean L = $(minimum(Lgrid))")
+        println(io, "evaluations: $(length(sweep_rows)) sweep + $(length(refine_rows)) refine (Nelder-Mead return value: $refine_return)")
+        println(io, "warnings: ", isempty(warnings) ? "none" : "")
+        foreach(w -> println(io, "  - ", w), warnings)
+    end
+    open(joinpath(tdir, "tune.txt"), "w") do io
+        print(io, tune_key_text(tunehp))
+        println(io, "lens = $(lens.dir)\nsetup = $(setup.dir)\nPSF_scale = $(setup.PSF_scale)")
+        println(io, "tuning set: $(tunehp.K) seeded draws (seed $(tunehp.seed)); reconstruction settings from rechp (see setup.txt)")
+        println(io, "elapsed = $(round(elapsed / 60, digits = 1)) min")
+        print(io, _owner_text())
+        print(io, _git_provenance())
+    end
+    _mark_complete(tdir)
+    verbose && @info "Tuned $(lens.kind) lens" α β mean_L warnings tdir
+    nothing
+end
+
+function _plot_sweep_heatmap(αs, βs, Lgrid, refine_path, chosen, savefile; title = "")
+    la, lb = log10.(αs), log10.(βs)
+    ha = length(la) > 1 ? (la[2] - la[1]) / 2 : 0.5
+    hb = length(lb) > 1 ? (lb[2] - lb[1]) / 2 : 0.5
+    fig, ax = subplots(figsize = (6.5, 5))
+    M = [isfinite(x) && x > 0 ? x : NaN for x in Lgrid]
+    im = ax.imshow(M, origin = "lower", extent = (la[1] - ha, la[end] + ha, lb[1] - hb, lb[end] + hb),
+                   aspect = "auto", cmap = "viridis_r", norm = matplotlib.colors.LogNorm())
+    fig.colorbar(im, ax = ax, label = "mean L over the tuning set")
+    for (i, b) in enumerate(lb), (j, a) in enumerate(la)
+        isfinite(M[i, j]) && ax.text(a, b, string(round(M[i, j], sigdigits = 3)), ha = "center", va = "center", fontsize = 7, color = "w")
+    end
+    if !isempty(refine_path)
+        ax.plot(log10.(first.(refine_path)), log10.(last.(refine_path)), "w.-", ms = 4, lw = 0.8, label = "refinement")
+    end
+    ax.plot([log10(chosen[1])], [log10(chosen[2])], "r*", ms = 14, label = "chosen")
+    ax.set_xlabel("log10 α"); ax.set_ylabel("log10 β"); ax.legend(loc = "upper left", fontsize = 8)
+    ax.set_title(title)
+    fig.tight_layout()
+    fig.savefig(savefile, dpi = 120)
+    plotclose()
+end
+
+# Ls: the refinement's evaluations in order; sweep_best_L: where it started from (the best sweep point)
+function _plot_refine_history(Ls, sweep_best_L, savefile)
+    fig, ax = subplots(figsize = (5, 3.5))
+    ax.plot(1:length(Ls), Ls, "o-", ms = 3, label = "evaluation")
+    ax.plot(0:length(Ls), accumulate(min, [sweep_best_L; Ls]), "k--", label = "best so far")
+    ax.plot([0], [sweep_best_L], "rs", ms = 6, label = "best sweep point (start)")
+    ax.set_xlabel("refinement evaluation"); ax.set_ylabel("mean L over the tuning set"); ax.legend()
+    fig.tight_layout()
+    fig.savefig(savefile, dpi = 120)
+    plotclose()
+end
+
+# ---------------------------------------------------------------------------------------------
+# entry point
+
+"""
+    tune_baseline_gpu(spec, jhp, tunehp; g = nothing, zchunk = 9, device = CuArray, force_redesign = false, verbose = true)
+
+Setup (and its PSF_scale), lens entry and tuning for one lens spec, each from the library or
+computed and added to it. Returns (; setup, lens, tuning).
+"""
+function tune_baseline_gpu(spec::AbstractLensSpec, jhp::JobHyperParams, tunehp::TuneHyperParams;
+                           g = nothing, zchunk = 9, device = CuArray, force_redesign = false, verbose = true)
+    @unpack php, imghp, rechp = jhp
+    g === nothing && (g = gpu_setup(php, imghp; zchunk, device))
+    setup = baseline_setup(g, php, imghp, rechp; verbose)
+    lens = library_lens(setup, spec, g, php, imghp; force_redesign, device, verbose)
+    tuning = library_tuning(setup, lens, tunehp, g, jhp; verbose)
+    (; setup, lens, tuning)
+end

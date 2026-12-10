@@ -337,3 +337,47 @@ function plot_image(image, imghp; figsize_x = DEFAULT_FIGSIZE_X, figsize_y = DEF
     plotclose()
     return fig, ax
 end
+
+# Every PSF of a lens (all wavelengths × all depths) in one figure: each panel a crop×crop window
+# around the focal spot (the brightest pixel of the summed PSFs), wavelength down the rows and
+# object distance across the columns (both sorted ascending), on one shared linear color scale.
+# Drawn as a single mosaic image rather than hundreds of axes, so it stays readable and fast even
+# for 41 × 65 PSFs. normalize = true divides each PSF by its own total first (shape only); false
+# shows raw values (shape and brightness). PSFs: the nF × nZ Matrix{Matrix} of gpu_PSFs_grid.
+function plot_PSFs_mosaic(PSFs, PSF_zcoords, freqs, php; crop = 16, normalize = false, title = "", savefile = "")
+    nF, nZ = size(PSFs)
+    N = size(PSFs[1], 1)
+    dist_m = [-z * php.wavcen / 1e6 for z in PSF_zcoords]
+    λ_μm = [php.wavcen / f for f in freqs]
+    pz, pf = sortperm(dist_m), sortperm(λ_μm)
+    c = min(crop, N)
+    i0, j0 = Tuple(argmax(sum(PSFs)))
+    r0 = clamp(i0 - c ÷ 2, 1, N - c + 1)
+    s0 = clamp(j0 - c ÷ 2, 1, N - c + 1)
+    gap = c >= 30 ? 4 : 2
+    M = fill(NaN, nF * (c + gap) - gap, nZ * (c + gap) - gap)
+    for (a, iF) in enumerate(pf), (b, iZ) in enumerate(pz)
+        A = PSFs[iF, iZ]
+        normalize && (A = A ./ sum(A))
+        M[(a-1)*(c+gap)+1:(a-1)*(c+gap)+c, (b-1)*(c+gap)+1:(b-1)*(c+gap)+c] = A[r0:r0+c-1, s0:s0+c-1]
+    end
+    vmax = maximum(filter(!isnan, M))
+    panel = 0.28 * c / 16                       # inches per panel
+    fig, ax = subplots(figsize = (max(4.0, nZ * panel) + 2.5, max(3.0, nF * panel) + 1.5))
+    cmap = get_cmap("inferno").copy(); cmap.set_bad("white")
+    im = ax.imshow(M, cmap = cmap, vmin = 0, vmax = vmax, interpolation = "nearest")
+    centers(n) = [(k - 1) * (c + gap) + (c - 1) / 2 for k in 1:n]
+    zstep = max(1, cld(nZ, 25)); fstep = max(1, cld(nF, 45))  # thin the tick labels for big grids
+    ax.set_yticks(centers(nF)[1:fstep:end]); ax.set_yticklabels([string(round(l, digits = 3)) for l in λ_μm[pf][1:fstep:end]])
+    ax.set_xticks(centers(nZ)[1:zstep:end]); ax.set_xticklabels([string(round(z, sigdigits = 3)) for z in dist_m[pz][1:zstep:end]], rotation = 90)
+    ax.xaxis.tick_top(); ax.xaxis.set_label_position("top")
+    ax.set_xlabel("object distance (m)"); ax.set_ylabel("λ (μm)")
+    ax.tick_params(length = 0)
+    for sp in ("top", "right", "bottom", "left"); ax.spines[sp].set_visible(false); end
+    fig.colorbar(im, ax = ax, shrink = 0.5, pad = 0.02,
+        label = normalize ? "fraction of PSF energy per pixel" : "raw PSF value")
+    ax.set_title(isempty(title) ? "$(c)×$(c) px around the focal spot" : title, pad = 40)
+    isempty(savefile) || fig.savefig(savefile, dpi = 150, bbox_inches = "tight")
+    plotclose()
+    nothing
+end

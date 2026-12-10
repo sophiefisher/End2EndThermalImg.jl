@@ -1,3 +1,5 @@
 /Manifest.toml
 .CondaPkg/
 .DS_Store
+# baseline library (src/gpu_baselines.jl), one per clone
+/baselines/

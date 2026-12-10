@@ -46,7 +46,13 @@ fields_match(a, b, fields) = all(getproperty(a, f) == getproperty(b, f) for f in
 # the first (i.e. most recent) match, or nothing if there isn't one. Anything that isn't a
 # results.jld2-containing folder with saved php/imghp (there's currently nothing else under
 # inversedesign/, but just in case) is skipped rather than erroring.
-function find_matching_monochromatic_design(php, imghp)
+#
+# design_settings: if given, also require the design's saved settings (iteration cap, tolerance,
+# starting geoms, target objective -- saved by design_monochromatic_lens_gpu) to equal these, so a
+# lookup for e.g. a 2000-iteration design never returns a 500-iteration one. Designs saved without
+# settings never match such a lookup. Used by the baseline library's MonochromaticLens
+# (src/gpu_baselines.jl).
+function find_matching_monochromatic_design(php, imghp; design_settings = nothing)
     root = ensure_inversedesign_folder()
     for run_name in sort(readdir(root); rev = true)
         run_folder = joinpath(root, run_name)
@@ -54,6 +60,9 @@ function find_matching_monochromatic_design(php, imghp)
         isfile(results_file) || continue
         saved = JLD2.load(results_file)
         haskey(saved, "php") && haskey(saved, "imghp") || continue
+        if design_settings !== nothing
+            (haskey(saved, "design_settings") && saved["design_settings"] == design_settings) || continue
+        end
         if fields_match(php, saved["php"], MONOCHROMATIC_DESIGN_PHP_FIELDS) &&
            fields_match(imghp, saved["imghp"], MONOCHROMATIC_DESIGN_IMGHP_FIELDS)
             return run_folder
