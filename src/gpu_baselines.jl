@@ -35,22 +35,7 @@ const BASELINE_CACHE_VERSION = 1
 baselines_root() = "baselines"
 
 # ---------------------------------------------------------------------------------------------
-# lens specs
-
-abstract type AbstractLensSpec end
-
-"Uniform lens: every pillar at the midpoint of the pillar-width range."
-struct UniformLens <: AbstractLensSpec end
-
-"""
-Monochromatic lens: maximizes the centre PSF pixel at the centre frequency and centre PSF depth
-(design_monochromatic_lens_gpu, LD_MMA from a uniform lens). maxeval / xtol_rel are the design's
-stopping criteria; a different value is a different lens (its own library entry).
-"""
-@with_kw struct MonochromaticLens <: AbstractLensSpec
-    maxeval::Int = 2000
-    xtol_rel::Float64 = 1e-8
-end
+# lens specs (the types are in src/prepare.jl, so OptimizeHyperParams.geoms_init can hold one)
 
 lens_kind(::UniformLens) = "uniform"
 lens_kind(::MonochromaticLens) = "monochromatic"
@@ -556,6 +541,84 @@ function _plot_refine_history(Ls, sweep_best_L, savefile)
     fig.tight_layout()
     fig.savefig(savefile, dpi = 120)
     plotclose()
+end
+
+# ---------------------------------------------------------------------------------------------
+# the end-to-end job's starting point
+
+# The starting lens opthp describes: its geoms_init spec, or the spec matching the older
+# geoms_init_type string; "loaded" returns (; path) instead (a lens without a spec).
+function start_lens_spec(opthp::OptimizeHyperParams)
+    if opthp.geoms_init !== nothing
+        isempty(opthp.geoms_init_type) ||
+            error("OptimizeHyperParams: give geoms_init or geoms_init_type, not both (got $(opthp.geoms_init) and \"$(opthp.geoms_init_type)\")")
+        return opthp.geoms_init
+    end
+    opthp.geoms_init_type in ("", "uniform") && return UniformLens()
+    opthp.geoms_init_type == "monochromatic" && return MonochromaticLens()
+    opthp.geoms_init_type == "loaded" && return (; path = opthp.geoms_init_path)
+    error("Unrecognized geoms_init_type: \"$(opthp.geoms_init_type)\"")
+end
+
+"""
+    resolve_start_gpu(g, jhp, tunehp; device = CuArray, verbose = true)
+
+The end-to-end job's starting point, from the baseline library: the setup (its PSF_scale, from the
+uniform lens), the starting lens (opthp's spec; designed and added if missing), and α, β --
+literal values from rechp, or for :tuned, the starting lens's tuned values (tuned with tunehp and
+added if missing). Leaves g at the setup's PSF_scale with the starting lens's kernels loaded.
+Returns (; setup, lens, tuning, geoms, α, β, PSF_scale, α_source, β_source).
+"""
+function resolve_start_gpu(g, jhp::JobHyperParams, tunehp::TuneHyperParams; device = CuArray, verbose = true)
+    @unpack php, imghp, rechp, opthp = jhp
+    for (name, v) in ((:α_init, rechp.α_init), (:β_init, rechp.β_init))
+        v === :auto && error("rechp.$name = :auto: the single-draw α/β pre-optimization was removed from the GPU path -- use :tuned (baseline library) or a number")
+        (v isa Symbol && v !== :tuned) && error("rechp.$name = :$v: expected a number or :tuned")
+    end
+    setup = baseline_setup(g, php, imghp, rechp; verbose)
+    spec = start_lens_spec(opthp)
+    lens = spec isa AbstractLensSpec ? library_lens(setup, spec, g, php, imghp; device, verbose) :
+           library_lens(setup, load_geoms(php, spec.path), g, php, imghp; kind = "loaded", source = abspath(spec.path), verbose)
+    tuned = rechp.α_init === :tuned || rechp.β_init === :tuned
+    tuning = tuned ? library_tuning(setup, lens, tunehp, g, jhp; verbose) : nothing
+    α = rechp.α_init === :tuned ? tuning.α : Float64(rechp.α_init)
+    β = rechp.β_init === :tuned ? tuning.β : Float64(rechp.β_init)
+    α_source = rechp.α_init === :tuned ? "tuned ($(tuning.dir))" : "literal (rechp.α_init)"
+    β_source = rechp.β_init === :tuned ? "tuned ($(tuning.dir))" : "literal (rechp.β_init)"
+    gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
+    gpu_compute_fftPSFs!(g.pm, g.gim, lens.geoms)
+    verbose && @info "End-to-end starting point" lens = lens.dir α α_source β β_source PSF_scale = setup.PSF_scale
+    (; setup, lens, tuning, geoms = lens.geoms, α, β, PSF_scale = setup.PSF_scale, α_source, β_source)
+end
+
+# Copies the library entries a run used into run_folder/baselines_used/ (everything except the
+# lens's 32 MB geoms.jld2; only the tuning folder actually used): setup.txt, psf_scale.txt, the lens
+# folder's files, and its tuning folder. `role` (e.g. "start") is recorded in baselines_used.txt
+# along with where each entry lives in the library and the values the run took from it.
+function save_baselines_used(run_folder, setup, lens, tuning = nothing; role = "start", notes = "")
+    dest = joinpath(run_folder, "baselines_used")
+    mkpath(dest)
+    for f in ("setup.txt", "psf_scale.txt")
+        isfile(joinpath(setup.dir, f)) && cp(joinpath(setup.dir, f), joinpath(dest, f); force = true)
+    end
+    lens_dest = joinpath(dest, basename(lens.dir))
+    mkpath(lens_dest)
+    for f in readdir(lens.dir)
+        src = joinpath(lens.dir, f)
+        (isfile(src) && f != "geoms.jld2") && cp(src, joinpath(lens_dest, f); force = true)
+    end
+    if tuning !== nothing
+        cp(tuning.dir, joinpath(lens_dest, basename(tuning.dir)); force = true)
+    end
+    open(joinpath(dest, "baselines_used.txt"), "a") do io
+        println(io, "[$role]")
+        println(io, "setup  = ", abspath(setup.dir))
+        println(io, "lens   = ", abspath(lens.dir), "   (geoms hash ", lens.geoms_hash, ")")
+        println(io, "tuning = ", tuning === nothing ? "none" : abspath(tuning.dir))
+        isempty(notes) || println(io, notes)
+        println(io)
+    end
+    dest
 end
 
 # ---------------------------------------------------------------------------------------------

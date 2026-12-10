@@ -324,8 +324,31 @@ function LoadedObject(;
     )
 end
 
+# Lens specs: recipes for a lens, used as the end-to-end starting lens (OptimizeHyperParams.geoms_init)
+# and as baselines. How a spec turns into geoms, and the library that caches lenses with their
+# tuned α/β, are in src/gpu_baselines.jl.
+abstract type AbstractLensSpec end
+
+"Uniform lens: every pillar at the midpoint of the pillar-width range."
+struct UniformLens <: AbstractLensSpec end
+
+"""
+Monochromatic lens: maximizes the centre PSF pixel at the centre frequency and centre PSF depth
+(design_monochromatic_lens_gpu, LD_MMA from a uniform lens). maxeval / xtol_rel are the design's
+stopping criteria; a different value is a different lens (its own library entry).
+"""
+@with_kw struct MonochromaticLens <: AbstractLensSpec
+    maxeval::Int = 2000
+    xtol_rel::Float64 = 1e-8
+end
+
 @with_kw struct OptimizeHyperParams
-    geoms_init_type::String # how to initialize the metasurface for the end-to-end
+    # Starting lens for the end-to-end optimization: either a lens spec in geoms_init (GPU path,
+    # e.g. UniformLens(), MonochromaticLens()), or the older geoms_init_type string ("uniform",
+    # "monochromatic", "loaded" + geoms_init_path), which the GPU path maps to a spec -- see
+    # start_lens_spec, src/gpu_baselines.jl. Give one or the other.
+    geoms_init::Union{Nothing, AbstractLensSpec} = nothing
+    geoms_init_type::String = "" # how to initialize the metasurface for the end-to-end
     geoms_init_path::String = "" # only used when geoms_init_type == "loaded" (see load_geoms, src/inversedesign.jl)
     maxeval::Int = 1000 # number of outer (geoms, α, β) optimization iterations; the only stopping criterion for now
     learning_rate::Float64 = 1e-3 # Adam learning rate used by train_outer_optimization_distributed (src/optimize.jl)
@@ -340,8 +363,9 @@ struct ReconstructionHyperParams{FloatType <: AbstractFloat}
     algorithm::Symbol # NLopt algorithm used by reconstruct_Tmap_and_zmap[_distributed], e.g. :LD_LBFGS, :LD_MMA
     α_init::Union{FloatType, Symbol} # initial regularization weights for the outer optimization
     β_init::Union{FloatType, Symbol} # (eventually optimized jointly with geoms). Either a literal
-                                      # value, or :auto, which resolve_initial_α_β
-                                      # (src/tune_regularization.jl) resolves via its own sweep.
+                                      # value, or :tuned (GPU path: the starting lens's tuned value
+                                      # from the baseline library, src/gpu_baselines.jl), or :auto
+                                      # (CPU path only: resolve_initial_α_β, src/tune_regularization.jl).
     maxeval::Int # NLopt stopping criteria used by reconstruct_Tmap_and_zmap[_distributed]
     xtol_rel::FloatType
     ftol_rel::FloatType
@@ -457,6 +481,13 @@ end
 # keyword (not a required positional argument) so every existing call site (which never uses that
 # mode) keeps working unchanged.
 function initialize_geoms(php::PhysicsHyperParams, opthp::OptimizeHyperParams; imghp = nothing)
+    if opthp.geoms_init !== nothing
+        # a lens spec: its geoms, straight from lens_geoms (inversedesign/ or a new design) -- not
+        # via the baseline library, which the end-to-end job uses instead (resolve_start_gpu)
+        opthp.geoms_init isa UniformLens && return initialize_geoms(php, "uniform")
+        imghp === nothing && error("initialize_geoms: geoms_init = $(opthp.geoms_init) requires imghp (pass it as a keyword argument)")
+        return lens_geoms(opthp.geoms_init, php, imghp).geoms
+    end
     opthp.geoms_init_type == "loaded" && return load_geoms(php, opthp.geoms_init_path)
     if opthp.geoms_init_type == "monochromatic"
         imghp === nothing && error("initialize_geoms: geoms_init_type == \"monochromatic\" requires imghp (pass it as a keyword argument)")

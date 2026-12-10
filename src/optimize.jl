@@ -337,10 +337,20 @@ end
 # final save) -- everything save_checkpoint_report (below) needs to regenerate the "final"-equivalent
 # comparison artifacts for a run that was cancelled/timed out before reaching opthp.maxeval. Mirrors
 # load_geoms (src/inversedesign.jl)'s JLD2.load pattern.
+# An OptimizeHyperParams saved before its fields last changed loads back as a JLD2
+# ReconstructedMutable (field access only); rebuild a current OptimizeHyperParams from whichever
+# of its fields still exist (the rest take their defaults).
+function upgrade_opthp(x)
+    x isa OptimizeHyperParams && return x
+    saved_fields = x isa JLD2.ReconstructedMutable ? typeof(x).parameters[2] : propertynames(x)
+    kw = (f => getproperty(x, f) for f in saved_fields if f in fieldnames(OptimizeHyperParams))
+    OptimizeHyperParams(; kw...)
+end
+
 function load_checkpoint_state(run_folder)
     saved = JLD2.load(joinpath(run_folder, "results.jld2"))
     (;
-        php = saved["php"], imghp = saved["imghp"], opthp = saved["opthp"], rechp = saved["rechp"],
+        php = saved["php"], imghp = saved["imghp"], opthp = upgrade_opthp(saved["opthp"]), rechp = saved["rechp"],
         PSF_scale = saved["PSF_scale"],
         geoms_init_flat = saved["geoms_init_flat"], geoms_opt_flat = saved["geoms_opt_flat"],
         α_opt = saved["α_opt"], β_opt = saved["β_opt"],

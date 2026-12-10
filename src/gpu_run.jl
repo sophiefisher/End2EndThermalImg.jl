@@ -104,34 +104,27 @@ _write_backend_note(run_folder) = write(joinpath(run_folder, "backend.txt"),
 
 # GPU analogue of run_and_save_outer_optimization_distributed (src/optimize.jl) -- see its comment
 # for the run-folder contents. Differences: the history additionally has per-step timing columns
-# (see train_outer_optimization_gpu), run_folder/backend.txt records the device, and the α/β
-# pre-optimization (gpu_find_or_resolve_initial_α_β, src/gpu_tune_regularization.jl) can also refine
-# literal values:
-#   - α and/or β = :auto: search over the :auto one(s), starting at α_start/β_start (defaults
-#     1e-7/1e-7, as the CPU version), the other held at its literal value.
-#   - tune_αβ = true with literal α, β: search over both, starting from those literal values.
-# Either way the result is saved in run_folder/tune_regularization/ and the main loop starts there.
+# (see train_outer_optimization_gpu), run_folder/backend.txt records the device, and α, β must be
+# numbers: the starting point (lens, α, β, PSF_scale) is resolved beforehand from the baseline
+# library by resolve_start_gpu (src/gpu_baselines.jl). Passing its result as `start` records the
+# library entries used in run_folder/baselines_used/; passing tunehp adds it to params.txt.
 function run_and_save_outer_optimization_gpu(g, geoms, α, β, jhp::JobHyperParams, PSF_scale, system_params;
     verbose = true, extra_test_objects::Vector{<:Pair{String, <:AbstractObjectType}} = Pair{String, AbstractObjectType}[],
-    tune_αβ = false, α_start = 1e-7, β_start = 1e-7, tune_maxeval = 100, tune_xtol_rel = 1e-6)
+    start = nothing, tunehp = nothing)
     @unpack php, imghp, rechp, opthp = jhp
+    (α isa Real && β isa Real) ||
+        error("run_and_save_outer_optimization_gpu: α, β must be numbers (got $α, $β) -- resolve :tuned with resolve_start_gpu first")
 
     root = ensure_optdata_folder()
     datetime = now()
     run_folder = joinpath(root, "opt_$(datetime)")
     mkdir(run_folder)
     write_params_summary(joinpath(run_folder, "params.txt"), php, imghp, opthp, rechp, system_params, PSF_scale)
+    tunehp === nothing || open(io -> (println(io); write_param_lines(io, :tunehp, tunehp)), joinpath(run_folder, "params.txt"), "a")
     _write_backend_note(run_folder)
-
-    if α === :auto || β === :auto || tune_αβ
-        tune = tune_αβ ? (true, true) : (α === :auto, β === :auto)
-        start = (α === :auto ? α_start : α, β === :auto ? β_start : β)
-        verbose && @info "Pre-optimizing α/β before the main optimization (GPU)" tune start
-        tune_out = gpu_find_or_resolve_initial_α_β(g, opthp, geoms, jhp, PSF_scale; α_start = start[1], β_start = start[2], tune,
-            xtol_rel = tune_xtol_rel, maxeval = tune_maxeval, verbose)
-        gpu_save_tune_regularization_state(g, run_folder, tune_out, geoms, jhp, PSF_scale)
-        α, β = tune_out.α, tune_out.β
-        verbose && @info "Resolved initial α/β" α β
+    if start !== nothing
+        save_baselines_used(run_folder, start.setup, start.lens, start.tuning; role = "start",
+            notes = "starting α = $(start.α) [$(start.α_source)]\nstarting β = $(start.β) [$(start.β_source)]")
     end
 
     (test_object, test_noise), extra_draws = _draw_test_objects(php, imghp, extra_test_objects)
