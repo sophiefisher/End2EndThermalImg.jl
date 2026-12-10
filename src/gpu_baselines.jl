@@ -296,7 +296,7 @@ the library's entry made from that spec if there is one (newest first); otherwis
 lens_geoms (inversedesign/ or a new design), added as a new entry. force_redesign = true designs
 anew and adds another entry (which later lookups then prefer). With geoms: found by hash, or added.
 """
-function library_lens(setup, spec::AbstractLensSpec, g, php, imghp; force_redesign = false, device = CuArray, verbose = true)
+function library_lens(setup, spec::AbstractLensSpec, g, php, imghp; force_redesign = false, device = g.gim.device, verbose = true)
     spec_text = lens_spec_text(spec, php, imghp)
     if !force_redesign
         hit = _find_lens_by_spec(setup.dir, spec_text)
@@ -561,7 +561,7 @@ function start_lens_spec(opthp::OptimizeHyperParams)
 end
 
 """
-    resolve_start_gpu(g, jhp, tunehp; device = CuArray, verbose = true)
+    resolve_start_gpu(g, jhp, tunehp; device = g.gim.device, verbose = true)
 
 The end-to-end job's starting point, from the baseline library: the setup (its PSF_scale, from the
 uniform lens), the starting lens (opthp's spec; designed and added if missing), and α, β --
@@ -569,7 +569,7 @@ literal values from rechp, or for :tuned, the starting lens's tuned values (tune
 added if missing). Leaves g at the setup's PSF_scale with the starting lens's kernels loaded.
 Returns (; setup, lens, tuning, geoms, α, β, PSF_scale, α_source, β_source).
 """
-function resolve_start_gpu(g, jhp::JobHyperParams, tunehp::TuneHyperParams; device = CuArray, verbose = true)
+function resolve_start_gpu(g, jhp::JobHyperParams, tunehp::TuneHyperParams; device = g.gim.device, verbose = true)
     @unpack php, imghp, rechp, opthp = jhp
     for (name, v) in ((:α_init, rechp.α_init), (:β_init, rechp.β_init))
         v === :auto && error("rechp.$name = :auto: the single-draw α/β pre-optimization was removed from the GPU path -- use :tuned (baseline library) or a number")
@@ -638,4 +638,220 @@ function tune_baseline_gpu(spec::AbstractLensSpec, jhp::JobHyperParams, tunehp::
     lens = library_lens(setup, spec, g, php, imghp; force_redesign, device, verbose)
     tuning = library_tuning(setup, lens, tunehp, g, jhp; verbose)
     (; setup, lens, tuning)
+end
+
+# ---------------------------------------------------------------------------------------------
+# end-of-run evaluation
+
+test_set(imghp, evalhp::EvaluateHyperParams) = seeded_draws(imghp, evalhp.K, evalhp.seed, "test")
+
+_mean_se(x) = (mean(x), length(x) > 1 ? std(x) / sqrt(length(x)) : 0.0)
+
+"""
+    evaluate_run_gpu(g, run_folder, tunehp, evalhp; extra_test_objects, device = g.gim.device, verbose = true)
+
+Scores a run's lens against the baselines on a fixed, seeded test set (evalhp.K draws, the same for
+every category), at its latest checkpoint (the final state once the run has finished). Categories:
+  - each evalhp.baselines lens with its tuned α/β (from the baseline library; tuned if missing)
+  - "end-to-end (trained α, β)": the run's lens and its own α/β, at the run's PSF_scale
+  - "end-to-end (re-tuned α, β)" (evalhp.retune_final): the run's lens with α/β tuned like a baseline;
+    the lens and its tuning are also added to the library (kind "endtoend")
+  - "starting point" (evalhp.include_initial): the run's starting lens and starting α/β at the run's
+    PSF_scale -- left out if identical to a baseline category (same geoms, α, β and PSF_scale)
+Tuned categories are scored at the setup's PSF_scale (from the uniform lens), the others at the
+run's own (the same for any run started from the uniform lens, or through the library).
+
+Writes run_folder/evaluation_<datetime>/ (summary.txt, scores.csv, evaluation.jld2, comparison
+plots, reconstruction comparisons, final_lens_retune/) and adds the baselines' library entries to
+run_folder/baselines_used/. Returns (; dir, categories, summary).
+"""
+function evaluate_run_gpu(g, run_folder, tunehp::TuneHyperParams, evalhp::EvaluateHyperParams;
+                          extra_test_objects = Pair{String, AbstractObjectType}[], device = g.gim.device, verbose = true)
+    t_start = time()
+    state = load_checkpoint_state(run_folder)
+    php, imghp, rechp = state.php, state.imghp, state.rechp
+    jhp = JobHyperParams(php = php, imghp = imghp, opthp = state.opthp, rechp = rechp)
+    iteration = state.history[end].iteration
+    eval_dir = joinpath(run_folder, "evaluation_$(now())")
+    mkdir(eval_dir)
+    verbose && @info "Evaluating run" run_folder iteration eval_dir
+
+    setup = baseline_setup(g, php, imghp, rechp; verbose)
+    run_scale = state.PSF_scale
+    same_scale = isapprox(run_scale, setup.PSF_scale; rtol = 1e-8)
+    final_geoms = unflatten_square_matrix(state.geoms_opt_flat)
+    init_geoms = unflatten_square_matrix(state.geoms_init_flat)
+
+    # categories: (; key, label, geoms, α, β, PSF_scale, lens_dir, tuning_dir, note)
+    cats = NamedTuple[]
+    for spec in evalhp.baselines
+        lens = library_lens(setup, spec, g, php, imghp; device, verbose)
+        tuning = library_tuning(setup, lens, tunehp, g, jhp; verbose)
+        save_baselines_used(run_folder, setup, lens, tuning; role = "baseline $(lens_kind(spec)), $(basename(eval_dir))")
+        push!(cats, (; key = lens_kind(spec), label = "$(lens_kind(spec)) (tuned α, β)", geoms = lens.geoms, α = tuning.α, β = tuning.β,
+                       PSF_scale = setup.PSF_scale, lens_dir = lens.dir, tuning_dir = tuning.dir, note = join(tuning.warnings, "; ")))
+    end
+    push!(cats, (; key = "endtoend_trained", label = "end-to-end (trained α, β)", geoms = final_geoms, α = state.α_opt, β = state.β_opt,
+                   PSF_scale = run_scale, lens_dir = "", tuning_dir = "", note = "iteration $iteration"))
+    if evalhp.retune_final
+        lens = library_lens(setup, final_geoms, g, php, imghp; kind = "endtoend", source = "$(abspath(run_folder)) (iteration $iteration)", verbose)
+        tuning = library_tuning(setup, lens, tunehp, g, jhp; verbose)
+        retune_dir = joinpath(eval_dir, "final_lens_retune")
+        cp(tuning.dir, retune_dir)
+        write(joinpath(retune_dir, "library_entry.txt"),
+            "also saved in: $(abspath(tuning.dir))\nlens: $(abspath(lens.dir))\ngeoms hash: $(lens.geoms_hash)\n")
+        push!(cats, (; key = "endtoend_retuned", label = "end-to-end (re-tuned α, β)", geoms = final_geoms, α = tuning.α, β = tuning.β,
+                       PSF_scale = setup.PSF_scale, lens_dir = lens.dir, tuning_dir = tuning.dir, note = join(tuning.warnings, "; ")))
+    end
+    skipped_initial = ""
+    if evalhp.include_initial
+        α0, β0 = state.history[1].α, state.history[1].β
+        # history stores α, β as exp(log(·)), so compare to roundoff, not bit-for-bit
+        dup = findfirst(c -> c.geoms == init_geoms && isapprox(c.α, α0; rtol = 1e-10) && isapprox(c.β, β0; rtol = 1e-10) &&
+                             isapprox(c.PSF_scale, run_scale; rtol = 1e-8), cats)
+        if dup === nothing
+            push!(cats, (; key = "start", label = "starting point (starting α, β)", geoms = init_geoms, α = α0, β = β0,
+                           PSF_scale = run_scale, lens_dir = "", tuning_dir = "", note = "iteration 0"))
+        else
+            skipped_initial = "starting point (starting lens, α = $α0, β = $β0) is identical to \"$(cats[dup].label)\" -- not scored separately"
+        end
+    end
+
+    # score every category on the same test draws
+    draws = test_set(imghp, evalhp)
+    (_, _), extra_draws = _draw_test_objects(php, imghp, evalhp.example_objects ? extra_test_objects : Pair{String, AbstractObjectType}[])
+    scores = Dict{String, Any}()
+    examples = Dict{String, Any}()        # key => [(object_opt, L) per example object]
+    for c in cats
+        gpu_set_PSF_scale!(g.pm, c.PSF_scale)
+        gpu_compute_fftPSFs!(g.pm, g.gim, c.geoms)
+        noisy = [gpu_make_noisy_image(g.gim, o, n, imghp.noise_type) for (o, n) in draws]
+        s = score_αβ(g.gim, draws, noisy, c.α, c.β, jhp)
+        scores[c.key] = s
+        ex = [(s.results[k].object_opt, s.L[k]) for k in 1:min(evalhp.n_examples, length(draws))]
+        for (_, (obj, noise)) in extra_draws
+            r = gpu_reconstruct_Tmap_and_zmap(g.gim, gpu_make_noisy_image(g.gim, obj, noise, imghp.noise_type), c.α, c.β, jhp; objective_scale = :auto)
+            push!(ex, (r.object_opt, sum(_L_parts(obj, r.object_opt))))
+        end
+        examples[c.key] = ex
+        verbose && @info "Scored $(c.label)" mean_L = round(s.mean_L, sigdigits = 5) α = c.α β = c.β time_s = round(s.time_s, digits = 1)
+    end
+
+    # outputs
+    ref = scores["endtoend_trained"]
+    summary = map(cats) do c
+        s = scores[c.key]
+        mL, seL = _mean_se(s.L)
+        d = s.L .- ref.L
+        md, sed = _mean_se(d)
+        (; category = c.label, α = c.α, β = c.β, PSF_scale = c.PSF_scale, mean_L = mL, se_L = seL,
+           mean_L_T = mean(s.L_T), mean_L_z = mean(s.L_z), mean_diff_vs_endtoend = md, se_diff_vs_endtoend = sed,
+           n_endtoend_better = count(<(0), ref.L .- s.L), K = length(s.L))
+    end
+    CSV.write(joinpath(eval_dir, "summary.csv"), DataFrame(summary))
+    long = [(; category = c.label, draw = k, L = scores[c.key].L[k], L_T = scores[c.key].L_T[k], L_z = scores[c.key].L_z[k],
+               reconstruction_iterations = scores[c.key].iters[k], return_value = scores[c.key].return_values[k])
+            for c in cats for k in eachindex(draws)]
+    CSV.write(joinpath(eval_dir, "scores.csv"), DataFrame(long))
+    jldsave(joinpath(eval_dir, "evaluation.jld2"); summary, long, categories = [Base.structdiff(c, (; geoms = nothing)) for c in cats],
+            iteration, run_PSF_scale = run_scale, setup_PSF_scale = setup.PSF_scale, evalhp_text = sprint(write_param_lines, :evalhp, evalhp),
+            tunehp_text = tune_key_text(tunehp), test_draws = draws)
+    _plot_evaluation_comparison(summary, joinpath(eval_dir, "comparison.png"); title = "$(basename(run_folder)), iteration $iteration, $(length(draws)) test draws")
+    _plot_paired_differences([c.label for c in cats], [scores[c.key].L .- ref.L for c in cats], joinpath(eval_dir, "paired_differences.png"))
+    ex_objects = [[draws[k][1] for k in 1:min(evalhp.n_examples, length(draws))]; [obj for (_, (obj, _)) in extra_draws]]
+    ex_names = [["test draw $k" for k in 1:min(evalhp.n_examples, length(draws))]; [name for (name, _) in extra_draws]]
+    for (i, (obj, name)) in enumerate(zip(ex_objects, ex_names))
+        _plot_reconstruction_comparison(obj, [(c.label, examples[c.key][i]...) for c in cats],
+            joinpath(eval_dir, "reconstructions_$(replace(name, " " => "_")).png"); title = "$name -- $(basename(run_folder)), iteration $iteration")
+    end
+    elapsed = time() - t_start
+    open(joinpath(eval_dir, "summary.txt"), "w") do io
+        println(io, "run: $(abspath(run_folder)) at iteration $iteration")
+        println(io, "test set: $(length(draws)) seeded draws (seed $(evalhp.seed)); reconstruction settings from the run's rechp")
+        println(io, "setup: $(abspath(setup.dir))  (PSF_scale $(setup.PSF_scale), from the uniform lens)")
+        println(io, "run PSF_scale: $run_scale", same_scale ? " (same as the setup's)" :
+            "  -- DIFFERENT from the setup's: the run's own α/β categories are scored at the run's scale, tuned ones at the setup's")
+        println(io)
+        f(x) = string(round(x, sigdigits = 4))
+        println(io, rpad("category", 34), lpad("α", 12), lpad("β", 12), lpad("mean L", 11), lpad("± s.e.", 11), lpad("L_T", 11), lpad("L_z", 11),
+                "   vs end-to-end (trained): mean ΔL ± s.e., # draws where end-to-end is better")
+        for r in summary
+            println(io, rpad(r.category, 34), lpad(f(r.α), 12), lpad(f(r.β), 12), lpad(f(r.mean_L), 11), lpad(f(r.se_L), 11),
+                    lpad(f(r.mean_L_T), 11), lpad(f(r.mean_L_z), 11), "   ", r.mean_diff_vs_endtoend >= 0 ? "+" : "", f(r.mean_diff_vs_endtoend),
+                    " ± ", f(r.se_diff_vs_endtoend), ", ", r.n_endtoend_better, "/", r.K)
+        end
+        println(io)
+        isempty(skipped_initial) || println(io, skipped_initial)
+        for c in cats
+            isempty(c.note) || println(io, "$(c.label): $(c.note)")
+            isempty(c.lens_dir) || println(io, "  lens: $(abspath(c.lens_dir))")
+            isempty(c.tuning_dir) || println(io, "  tuning: $(abspath(c.tuning_dir))")
+        end
+        println(io, "\nelapsed: $(round(elapsed / 60, digits = 1)) min")
+        print(io, _owner_text())
+        print(io, _git_provenance())
+    end
+    verbose && @info "Evaluation done" eval_dir minutes = round(elapsed / 60, digits = 1)
+    (; dir = eval_dir, categories = cats, summary)
+end
+
+function _plot_evaluation_comparison(summary, savefile; title = "")
+    n = length(summary)
+    fig, axes = subplots(1, 3, figsize = (15, 0.6 * n + 1.8), sharey = true)
+    y = collect(0:n-1)
+    labels = [r.category for r in summary]
+    for (ax, field, name) in zip(axes, (:mean_L, :mean_L_T, :mean_L_z), ("L (total)", "L_T (temperature)", "L_z (depth)"))
+        vals = [getfield(r, field) for r in summary]
+        err = field == :mean_L ? [r.se_L for r in summary] : nothing
+        ax.barh(y, vals; xerr = err, color = ["C$(i % 10)" for i in 0:n-1], alpha = 0.85, capsize = 3)
+        for (i, (yi, v)) in enumerate(zip(y, vals))
+            ax.text(v + (err === nothing ? 0.0 : err[i]), yi, "  $(round(v, sigdigits = 3))", va = "center", fontsize = 8)
+        end
+        ax.set_xlabel("mean $name over the test set")
+        ax.set_xlim(0, 1.35 * maximum(vals .+ (err === nothing ? 0.0 : err)))
+    end
+    axes[0].set_yticks(y); axes[0].set_yticklabels(labels); axes[0].invert_yaxis()
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(savefile, dpi = 120)
+    plotclose()
+end
+
+# per-draw L(category) - L(end-to-end, trained α/β): below 0 = that category did better on that draw
+function _plot_paired_differences(labels, diffs, savefile)
+    n = length(labels)
+    fig, ax = subplots(figsize = (8, 0.6 * n + 1.5))
+    for (i, d) in enumerate(diffs)
+        ax.plot(d, fill(i - 1, length(d)) .+ 0.12 .* (rand(length(d)) .- 0.5), "o", ms = 3, alpha = 0.5, color = "C$((i - 1) % 10)")
+        m, se = _mean_se(d)
+        ax.errorbar([m], [i - 1], xerr = [se], fmt = "kD", ms = 5, capsize = 3)
+    end
+    ax.axvline(0, color = "gray", lw = 1)
+    ax.set_yticks(collect(0:n-1)); ax.set_yticklabels(labels); ax.invert_yaxis()
+    ax.set_xlabel("L(category) − L(end-to-end, trained α, β), per test draw   (◆ mean ± s.e.)")
+    fig.tight_layout()
+    fig.savefig(savefile, dpi = 120)
+    plotclose()
+end
+
+# one test object: ground truth and every category's reconstruction, T (top row) and z (bottom row)
+function _plot_reconstruction_comparison(object, recons, savefile; title = "")
+    n = length(recons) + 1
+    # one extra narrow column for the two colorbars, so every panel is the same size
+    fig, axes = subplots(2, n + 1, figsize = (2.6 * n + 0.8, 5.4), squeeze = false,
+                         gridspec_kw = Dict("width_ratios" => [fill(1.0, n); 0.07]))
+    Tlims = (minimum(object.Tmap), maximum(object.Tmap))
+    zlims = (minimum(object.zmap), maximum(object.zmap))
+    panels = [("ground truth", object, NaN); [(lab, o, L) for (lab, o, L) in recons]]
+    for (j, (lab, o, L)) in enumerate(panels)
+        imT = axes[0, j-1].imshow(o.Tmap, cmap = "magma", vmin = Tlims[1], vmax = Tlims[2])
+        imz = axes[1, j-1].imshow(o.zmap, cmap = "viridis", vmin = zlims[1], vmax = zlims[2])
+        axes[0, j-1].set_title(isnan(L) ? lab : "$lab\nL = $(round(L, sigdigits = 3))", fontsize = 8)
+        axes[0, j-1].axis("off"); axes[1, j-1].axis("off")
+        j == n && (fig.colorbar(imT, cax = axes[0, n], label = "T (K)"); fig.colorbar(imz, cax = axes[1, n], label = "z (unitless)"))
+    end
+    fig.suptitle(title, fontsize = 10)
+    fig.tight_layout()
+    fig.savefig(savefile, dpi = 110)
+    plotclose()
 end

@@ -17,13 +17,16 @@ const E = End2EndThermalImg
 # Env vars:
 #   E2E_PARAMS           parameter-set file (default scripts/params/production_10-30cm.jl)
 #   E2E_ALPHA_INIT / E2E_BETA_INIT   override α_init / β_init: a number, or "tuned"
+#   E2E_EVALUATE         "0": skip the end-of-run evaluation against the baselines (evaluate_run_gpu,
+#                        with the params file's `evalhp`, or EvaluateHyperParams() defaults). It can be
+#                        run later on its own: cluster_scripts/run_evaluate_run_gpu.sh
 #   E2E_ZCHUNK           PSF depths per batched n2f FFT (default 9), which bounds GPU memory
 #   E2E_MAXEVAL          override opthp.maxeval (e.g. a few iterations for a smoke test). When
 #                        resuming, the TOTAL iteration count to run up to (including the source's)
 #   E2E_RESUME_FROM      a run folder (optdata/opt_<datetime>) to continue from its latest checkpoint,
 #                        into a new run folder -- see resume_and_save_outer_optimization_gpu. Its own
-#                        php/imghp/opthp/rechp/PSF_scale are used; E2E_PARAMS and E2E_ALPHA_INIT/BETA_INIT
-#                        are ignored.
+#                        php/imghp/opthp/rechp/PSF_scale are used; E2E_ALPHA_INIT/BETA_INIT are ignored,
+#                        and E2E_PARAMS (optional) only supplies `tunehp` / `evalhp` for the evaluation.
 
 global_logger(ConsoleLogger(stdout))   # see endtoend_opt.jl
 CUDA.allowscalar(false)
@@ -39,7 +42,6 @@ if isempty(resume_from)
     αβ_init_override = (haskey(ENV, "E2E_ALPHA_INIT") ? parse_αβ_init(ENV["E2E_ALPHA_INIT"]) : nothing,
                         haskey(ENV, "E2E_BETA_INIT") ? parse_αβ_init(ENV["E2E_BETA_INIT"]) : nothing)
     include(params_file)
-    tunehp = @isdefined(tunehp) ? tunehp : TuneHyperParams()
 else
     isfile(joinpath(resume_from, "results.jld2")) || error("E2E_RESUME_FROM has no results.jld2: $resume_from")
     println("resuming from ", resume_from)
@@ -47,7 +49,16 @@ else
     php, imghp, opthp, rechp = checkpoint.php, checkpoint.imghp, checkpoint.opthp, checkpoint.rechp
     println("checkpoint at iteration ", checkpoint.history[end].iteration, ": α = ", checkpoint.α_opt, ", β = ", checkpoint.β_opt)
     jhp = JobHyperParams(php = php, imghp = imghp, opthp = opthp, rechp = rechp)
+    if haskey(ENV, "E2E_PARAMS")      # only for its tunehp / evalhp
+        _settings = Module()
+        Core.eval(_settings, :(using End2EndThermalImg))
+        Base.include(_settings, abspath(ENV["E2E_PARAMS"]))
+        isdefined(_settings, :tunehp) && (tunehp = _settings.tunehp)
+        isdefined(_settings, :evalhp) && (evalhp = _settings.evalhp)
+    end
 end
+tunehp = @isdefined(tunehp) ? tunehp : TuneHyperParams()
+evalhp = get(ENV, "E2E_EVALUATE", "1") == "0" ? nothing : (@isdefined(evalhp) ? evalhp : EvaluateHyperParams())
 zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9"))
 # E2E_MAXEVAL: override opthp.maxeval (number of outer iterations), e.g. for a short smoke test
 if haskey(ENV, "E2E_MAXEVAL")
@@ -56,7 +67,7 @@ if haskey(ENV, "E2E_MAXEVAL")
 end
 
 println("\n--- job params ---")
-for (label, x) in ((:php, php), (:imghp, imghp), (:opthp, opthp), (:rechp, rechp), (isempty(resume_from) ? ((:tunehp, tunehp),) : ())...)
+for (label, x) in ((:php, php), (:imghp, imghp), (:opthp, opthp), (:rechp, rechp), (:tunehp, tunehp), (:evalhp, evalhp))
     E.write_param_lines(stdout, label, x)
     println()
 end
@@ -76,30 +87,17 @@ if isempty(resume_from)
     start.tuning === nothing || foreach(w -> println("WARNING (tuning): ", w), start.tuning.warnings)
 end
 
-# extra human-readable test objects -- same as endtoend_opt.jl
-Tlb, Tub = E.get_object_Textent(imghp.object_type)
-zlb_μm, zub_μm = E.get_object_zextent(imghp.object_type)
-mit_object_type = LoadedObject(
-    Tmap_path = "objdata/MIT$(imghp.objN).csv",
-    zmap_path = "objdata/MIT$(imghp.objN)_zmap.csv",
-    Tlb = Tlb, Tub = Tub, zlb_μm = zlb_μm, zub_μm = zub_μm,
-    php = php
-)
-gaussian_object_type = GaussianObject(
-    Tlb = Tlb, Tub = Tub, std_dev_T = imghp.objN / 4,
-    zlb_μm = zlb_μm, zub_μm = zub_μm, std_dev_z = imghp.objN / 4,
-    php = php
-)
-extra_test_objects = ["MIT" => mit_object_type, "Gaussian" => gaussian_object_type]
+# extra human-readable test objects (MIT logo, Gaussian) -- same as endtoend_opt.jl
+extra_test_objects = E.default_extra_test_objects(php, imghp)
 
 if isempty(resume_from)
     println("\n--- running outer optimization on the GPU (", opthp.maxeval, " iterations; α = ", start.α, ", β = ", start.β, ") ---")
     out = E.run_and_save_outer_optimization_gpu(g, start.geoms, start.α, start.β, jhp, start.PSF_scale, system_params;
-        verbose = true, extra_test_objects = extra_test_objects, start, tunehp)
+        verbose = true, extra_test_objects = extra_test_objects, start, tunehp, evalhp)
 else
     println("\n--- resuming outer optimization on the GPU (iterations ", checkpoint.history[end].iteration + 1, " to ", opthp.maxeval, ") ---")
     out = E.resume_and_save_outer_optimization_gpu(g, resume_from, jhp, system_params;
-        verbose = true, extra_test_objects = extra_test_objects)
+        verbose = true, extra_test_objects = extra_test_objects, tunehp, evalhp)
 end
 
 println("\n=== Done ===")
@@ -108,3 +106,4 @@ println("results_file = ", out.results_file)
 println("final α      = ", out.α)
 println("final β      = ", out.β)
 println("final L      = ", out.history[end].L)
+out.evaluation === nothing || println("evaluation   = ", out.evaluation.dir)

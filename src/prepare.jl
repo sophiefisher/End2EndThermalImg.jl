@@ -422,6 +422,18 @@ end
     refine_xtol_log::Float64 = 0.05                  # stop when steps change α, β by < ~5%
 end
 
+# End-of-run evaluation (evaluate_run_gpu, src/gpu_baselines.jl): every category scored on the same
+# fixed, seeded test set (separate from the tuning set). Not part of any cache key.
+@with_kw struct EvaluateHyperParams
+    K::Int = 24                                      # test-set size
+    seed::Int = 2                                    # which draws make up the test set
+    baselines::Vector{AbstractLensSpec} = AbstractLensSpec[UniformLens(), MonochromaticLens()]  # each with its tuned α/β
+    retune_final::Bool = true                        # also score the final lens with re-tuned α/β
+    include_initial::Bool = true                     # also score the starting lens + starting α/β, if not identical to a baseline
+    n_examples::Int = 3                              # test-set draws shown as reconstruction comparisons
+    example_objects::Bool = true                     # also show the MIT and Gaussian objects
+end
+
 @with_kw struct JobHyperParams
     php::PhysicsHyperParams
     imghp::ImagingHyperParams

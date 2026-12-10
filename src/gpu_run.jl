@@ -73,6 +73,24 @@ function _gpu_reconstruction_plot(g, object, noise, α, β, jhp, extra_title, sa
     result
 end
 
+# The two human-readable extra test objects (MIT logo, Gaussian), spanning the random objects' T and
+# z extents -- as endtoend_opt.jl builds them. The MIT object needs objdata/MIT<objN>.csv (+
+# _zmap.csv); without them it's left out (with a warning) rather than failing the job.
+function default_extra_test_objects(php, imghp)
+    Tlb, Tub = get_object_Textent(imghp.object_type)
+    zlb_μm, zub_μm = get_object_zextent(imghp.object_type)
+    objects = Pair{String, AbstractObjectType}[]
+    mit_T, mit_z = "objdata/MIT$(imghp.objN).csv", "objdata/MIT$(imghp.objN)_zmap.csv"
+    if isfile(mit_T) && isfile(mit_z)
+        push!(objects, "MIT" => LoadedObject(Tmap_path = mit_T, zmap_path = mit_z, Tlb = Tlb, Tub = Tub, zlb_μm = zlb_μm, zub_μm = zub_μm, php = php))
+    else
+        @warn "No $mit_T / $mit_z -- leaving out the MIT test object"
+    end
+    push!(objects, "Gaussian" => GaussianObject(Tlb = Tlb, Tub = Tub, std_dev_T = imghp.objN / 4,
+                                                zlb_μm = zlb_μm, zub_μm = zub_μm, std_dev_z = imghp.objN / 4, php = php))
+    objects
+end
+
 _draw_test_objects(php, imghp, extra_test_objects) = (
     with_tuning_rng(php, imghp) do
         (get_object(imghp), generate_noise(imghp))
@@ -107,10 +125,12 @@ _write_backend_note(run_folder) = write(joinpath(run_folder, "backend.txt"),
 # (see train_outer_optimization_gpu), run_folder/backend.txt records the device, and α, β must be
 # numbers: the starting point (lens, α, β, PSF_scale) is resolved beforehand from the baseline
 # library by resolve_start_gpu (src/gpu_baselines.jl). Passing its result as `start` records the
-# library entries used in run_folder/baselines_used/; passing tunehp adds it to params.txt.
+# library entries used in run_folder/baselines_used/; passing tunehp adds it to params.txt. With
+# evalhp (and tunehp), the run is evaluated against the baselines when training ends (see
+# _evaluate_at_end).
 function run_and_save_outer_optimization_gpu(g, geoms, α, β, jhp::JobHyperParams, PSF_scale, system_params;
     verbose = true, extra_test_objects::Vector{<:Pair{String, <:AbstractObjectType}} = Pair{String, AbstractObjectType}[],
-    start = nothing, tunehp = nothing)
+    start = nothing, tunehp = nothing, evalhp = nothing)
     @unpack php, imghp, rechp, opthp = jhp
     (α isa Real && β isa Real) ||
         error("run_and_save_outer_optimization_gpu: α, β must be numbers (got $α, $β) -- resolve :tuned with resolve_start_gpu first")
@@ -146,7 +166,8 @@ function run_and_save_outer_optimization_gpu(g, geoms, α, β, jhp::JobHyperPara
     _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_initial, test_object, test_noise, extra_draws, jhp; verbose)
     results_file = joinpath(run_folder, "results.jld2")
     verbose && @info "Saved results" file=results_file
-    (; results_file, run_folder, geoms = out.geoms, α = out.α, β = out.β, history = out.history)
+    evaluation = _evaluate_at_end(g, run_folder, tunehp, evalhp, extra_test_objects; verbose)
+    (; results_file, run_folder, geoms = out.geoms, α = out.α, β = out.β, history = out.history, evaluation)
 end
 
 # Continues a run from its latest checkpoint (results.jld2 in source_folder) into a NEW run folder
@@ -159,7 +180,8 @@ end
 # parameter (sign-like), until its moment estimates rebuild. Writes resumed_from.txt, and
 # reconstruction_resumed*.png at the starting (checkpoint) state.
 function resume_and_save_outer_optimization_gpu(g, source_folder, jhp::JobHyperParams, system_params;
-    verbose = true, extra_test_objects::Vector{<:Pair{String, <:AbstractObjectType}} = Pair{String, AbstractObjectType}[])
+    verbose = true, extra_test_objects::Vector{<:Pair{String, <:AbstractObjectType}} = Pair{String, AbstractObjectType}[],
+    tunehp = nothing, evalhp = nothing)
     @unpack php, imghp, rechp, opthp = jhp
     state = load_checkpoint_state(source_folder)
     (state.php.num_unit_cells == php.num_unit_cells && state.imghp.PSF_zlen == imghp.PSF_zlen && state.php.freq_order == php.freq_order) ||
@@ -203,7 +225,21 @@ function resume_and_save_outer_optimization_gpu(g, source_folder, jhp::JobHyperP
     _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_initial, test_object, test_noise, extra_draws, jhp; verbose)
     results_file = joinpath(run_folder, "results.jld2")
     verbose && @info "Saved results" file=results_file
-    (; results_file, run_folder, geoms = out.geoms, α = out.α, β = out.β, history = out.history)
+    evaluation = _evaluate_at_end(g, run_folder, tunehp, evalhp, extra_test_objects; verbose)
+    (; results_file, run_folder, geoms = out.geoms, α = out.α, β = out.β, history = out.history, evaluation)
+end
+
+# End-of-run evaluation against the baselines (evaluate_run_gpu, src/gpu_baselines.jl), if evalhp
+# and tunehp are given. A failure here is logged, not thrown: training's results are already saved,
+# and the evaluation can be rerun on its own (scripts/gpu/evaluate_run_gpu.jl).
+function _evaluate_at_end(g, run_folder, tunehp, evalhp, extra_test_objects; verbose = true)
+    (evalhp === nothing || tunehp === nothing) && return nothing
+    try
+        evaluate_run_gpu(g, run_folder, tunehp, evalhp; extra_test_objects, verbose)
+    catch err
+        @error "End-of-run evaluation failed -- training results are saved; rerun it with scripts/gpu/evaluate_run_gpu.jl" run_folder exception = (err, catch_backtrace())
+        nothing
+    end
 end
 
 # End-of-run artifacts shared by run_and_save_outer_optimization_gpu and
