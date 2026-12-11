@@ -23,6 +23,9 @@ const E = End2EndThermalImg
 #   E2E_ZCHUNK           PSF depths per batched n2f FFT (default 9), which bounds GPU memory
 #   E2E_MAXEVAL          override opthp.maxeval (e.g. a few iterations for a smoke test). When
 #                        resuming, the TOTAL iteration count to run up to (including the source's)
+#   E2E_LEARNING_RATE    override opthp.learning_rate (Adam; geoms, and α/β unless the next is set)
+#   E2E_LEARNING_RATE_AB override opthp.learning_rate_αβ (Adam rate for log α / log β only). Both
+#                        also apply when resuming (the restored Adam moments are kept)
 #   E2E_RESUME_FROM      a run folder (optdata/opt_<datetime>) to continue from its latest checkpoint,
 #                        into a new run folder -- see resume_and_save_outer_optimization_gpu. Its own
 #                        php/imghp/opthp/rechp/PSF_scale are used; E2E_ALPHA_INIT/BETA_INIT are ignored,
@@ -60,9 +63,14 @@ end
 tunehp = @isdefined(tunehp) ? tunehp : TuneHyperParams()
 evalhp = get(ENV, "E2E_EVALUATE", "1") == "0" ? nothing : (@isdefined(evalhp) ? evalhp : EvaluateHyperParams())
 zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9"))
-# E2E_MAXEVAL: override opthp.maxeval (number of outer iterations), e.g. for a short smoke test
-if haskey(ENV, "E2E_MAXEVAL")
-    opthp = OptimizeHyperParams(opthp; maxeval = parse(Int, ENV["E2E_MAXEVAL"]))
+# E2E_MAXEVAL: override opthp.maxeval (number of outer iterations), e.g. for a short smoke test;
+# E2E_LEARNING_RATE / E2E_LEARNING_RATE_AB: override opthp.learning_rate / learning_rate_αβ
+opthp_overrides = (; (haskey(ENV, "E2E_MAXEVAL") ? (; maxeval = parse(Int, ENV["E2E_MAXEVAL"])) : (;))...,
+                     (haskey(ENV, "E2E_LEARNING_RATE") ? (; learning_rate = parse(Float64, ENV["E2E_LEARNING_RATE"])) : (;))...,
+                     (haskey(ENV, "E2E_LEARNING_RATE_AB") ? (; learning_rate_αβ = parse(Float64, ENV["E2E_LEARNING_RATE_AB"])) : (;))...)
+if !isempty(opthp_overrides)
+    println("opthp overrides from the environment: ", opthp_overrides)
+    opthp = OptimizeHyperParams(opthp; opthp_overrides...)
     jhp = JobHyperParams(php = php, imghp = imghp, opthp = opthp, rechp = rechp)
 end
 
