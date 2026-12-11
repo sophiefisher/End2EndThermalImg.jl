@@ -40,21 +40,26 @@ const MONOCHROMATIC_DESIGN_IMGHP_FIELDS = (:objN, :imgN, :binN, :sampleN, :PSF_z
 # even though the field the type parameter prints is one it was actually saved with.
 fields_match(a, b, fields) = all(getproperty(a, f) == getproperty(b, f) for f in fields)
 
-# Scans inversedesign/ for an existing design_monochromatic_lens run whose saved php/imghp match
-# the current ones on the fields that function actually depends on. Folders are named
-# monochromatic_lens_<datetime>, so sorting the names descending gives most-recent-first; returns
-# the first (i.e. most recent) match, or nothing if there isn't one. Anything that isn't a
-# results.jld2-containing folder with saved php/imghp (there's currently nothing else under
-# inversedesign/, but just in case) is skipped rather than erroring.
+# Scans inversedesign/ for an existing design of `kind` ("monochromatic": design_monochromatic_lens
+# / _gpu; "achromatic": design_achromatic_lens_gpu) whose saved php/imghp match the current ones on
+# the fields the designs depend on (the same lists for both: the achromatic design uses every
+# Chebyshev frequency and the centre depth, the monochromatic one the centre frequency and depth,
+# all fixed by these fields). Folders are named <kind>_lens_<datetime>, so only those are
+# considered, and sorting the names descending gives most-recent-first; returns the first (i.e.
+# most recent) match, or nothing if there isn't one. Anything that isn't a results.jld2-containing
+# folder with saved php/imghp is skipped rather than erroring.
 #
-# design_settings: if given, also require the design's saved settings (iteration cap, tolerance,
-# starting geoms, target objective -- saved by design_monochromatic_lens_gpu) to equal these, so a
-# lookup for e.g. a 2000-iteration design never returns a 500-iteration one. Designs saved without
-# settings never match such a lookup. Used by the baseline library's MonochromaticLens
-# (src/gpu_baselines.jl).
-function find_matching_monochromatic_design(php, imghp; design_settings = nothing)
+# design_settings: if given, also require the design's saved settings (iteration cap, tolerances,
+# starting geoms, target objective -- saved by the GPU designs) to equal these, so a lookup for
+# e.g. a 2000-iteration design never returns a 500-iteration one. Designs saved without settings
+# never match such a lookup. Used by the baseline library's lens specs (src/gpu_baselines.jl).
+find_matching_monochromatic_design(php, imghp; design_settings = nothing) =
+    find_matching_design("monochromatic", php, imghp; design_settings)
+
+function find_matching_design(kind::AbstractString, php, imghp; design_settings = nothing)
     root = ensure_inversedesign_folder()
     for run_name in sort(readdir(root); rev = true)
+        startswith(run_name, "$(kind)_lens_") || continue
         run_folder = joinpath(root, run_name)
         results_file = joinpath(run_folder, "results.jld2")
         isfile(results_file) || continue

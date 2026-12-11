@@ -121,3 +121,119 @@ function design_monochromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", 
     verbose && @info "Saved results" file=results_file
     (; results_file, run_folder, objective_opt, geoms_opt_flat, return_value, objective_history, PSF_scale, design_settings)
 end
+
+# ---------------------------------------------------------------------------------------------
+# Achromatic lens (the max-min analogue of the monochromatic design): maximize, over geoms, the
+# minimum over every Chebyshev frequency f of the raw centre PSF pixel PSF_f(centre) at the centre
+# PSF depth. Non-smooth, so in epigraph form with one extra variable t:
+#     maximize t   subject to   t - PSF_f(centre; geoms) <= 0   for every f,
+# over x = [vec(geoms); t], with LD_MMA (all nF constraints as one vector-valued NLopt
+# constraint, so a single batched forward pass gives every frequency's value). t is the objective;
+# at a converged design it equals the worst-case centre value min_f PSF_f(centre).
+
+# All-frequency, one-depth (centre PSF depth) model. Returns (; pm, freqs, center_zcoord).
+function gpu_achromatic_lens_model(php::PhysicsHyperParams, imghp::ImagingHyperParams; device = CuArray)
+    PSF_zcoords = get_PSF_zcoords(imghp)
+    center_zcoord = PSF_zcoords[cld(length(PSF_zcoords), 2)]
+    freqs = get_freq_chebpoints(php)
+    surrogates = load_surrogate_models(php)
+    plans_n2f, _ = get_fft_plans(php, imghp)
+    n2f_kernels = get_n2f_kernels(freqs, plans_n2f, php, imghp)
+    pm = gpu_psf_model(surrogates, n2f_kernels, freqs, php, imghp, 1.0; device, zchunk = 1, zcoords = [center_zcoord])
+    (; pm, freqs, center_zcoord)
+end
+
+# Centre PSF pixel of every frequency (host vector, length nF) at geoms and the model's current
+# PSF_scale, and optionally their gradients w.r.t. geoms (host Nuc x Nuc x nF).
+function gpu_achromatic_centers(pm::GPUPSFModel, geoms; gradient = true)
+    gpu_far_fields!(pm, geoms)
+    PSF = gpu_PSFs(pm)                       # psfN x psfN x nF (one depth)
+    c = cld(pm.psfN, 2)
+    vals = vec(Array(view(PSF, c:c, c:c, :)))
+    gradient || return (vals, nothing)
+    ΔPSF = similar(PSF); fill!(ΔPSF, 0)
+    view(ΔPSF, c:c, c:c, :) .= 1.0           # one-hot at the centre pixel of every frequency's PSF
+    (vals, gpu_Δgeoms_per_freq(pm, ΔPSF))
+end
+
+function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xtol_rel = 1e-8, maxeval = 2000, ineq_tol = 1e-8,
+                                    iteration_print = 50, verbose = true, target_objective = 1.0, device = CuArray)
+    datetime = now()
+    verbose && @info "Designing achromatic lens (GPU)" datetime=datetime
+    root = ensure_inversedesign_folder()
+    run_folder = joinpath(root, "achromatic_lens_$(datetime)")
+    mkdir(run_folder)
+
+    m = gpu_achromatic_lens_model(php, imghp; device)
+    pm, freqs, center_zcoord = m.pm, m.freqs, m.center_zcoord
+    Nuc, nF = php.num_unit_cells, length(freqs)
+    n = Nuc^2
+    geoms_init_flat = initialize_geoms(php::PhysicsHyperParams, geoms_init_type)[:]
+
+    # PSF_scale: so the worst-case centre value at the initial geoms is target_objective (the
+    # objective is exactly linear in it), the analogue of the monochromatic design's choice
+    gpu_set_PSF_scale!(pm, 1.0)
+    vals_ref, _ = gpu_achromatic_centers(pm, reshape(geoms_init_flat, Nuc, Nuc); gradient = false)
+    PSF_scale = choose_PSF_scale(minimum(vals_ref), 1.0; target_mean = target_objective)
+    verbose && @info "Auto-chose PSF_scale" PSF_scale worst_center_at_reference_scale = minimum(vals_ref)
+    gpu_set_PSF_scale!(pm, PSF_scale)
+    t_init = minimum(vals_ref) * PSF_scale
+
+    objective_history = Float64[]        # t, at every objective evaluation
+    worst_center_history = Float64[]     # min_f PSF_f(centre), at every constraint evaluation
+
+    function objective(x, grad)
+        if length(grad) > 0
+            grad .= 0
+            grad[end] = 1
+        end
+        push!(objective_history, x[end])
+        if verbose && length(objective_history) % iteration_print == 0
+            @info "Iteration $(length(objective_history)): t = $(x[end]), worst-case centre value = $(isempty(worst_center_history) ? NaN : worst_center_history[end])"
+        end
+        x[end]
+    end
+
+    # result[f] = t - PSF_f(centre) <= 0; grad[j, f] = ∂result[f]/∂x[j] (NLopt.jl's layout)
+    function constraints(result, x, grad)
+        geoms = reshape(view(x, 1:n), Nuc, Nuc)
+        vals, G = gpu_achromatic_centers(pm, geoms; gradient = length(grad) > 0)
+        result .= x[end] .- vals
+        push!(worst_center_history, minimum(vals))
+        if length(grad) > 0
+            for f in 1:nF
+                grad[1:n, f] .= .-vec(view(G, :, :, f))
+                grad[n+1, f] = 1
+            end
+        end
+        nothing
+    end
+
+    opt = Opt(:LD_MMA, n + 1)
+    opt.lower_bounds = [fill(php.pillar_width_lb, n); -Inf]
+    opt.upper_bounds = [fill(php.pillar_width_ub, n); Inf]
+    opt.max_objective = objective
+    inequality_constraint!(opt, constraints, fill(ineq_tol, nF))
+    opt.xtol_rel = xtol_rel
+    opt.maxeval = maxeval
+
+    t = @elapsed (t_opt, x_opt, return_value) = NLopt.optimize(opt, [geoms_init_flat; t_init])
+    geoms_opt_flat = x_opt[1:n]
+    center_values_final, _ = gpu_achromatic_centers(pm, reshape(geoms_opt_flat, Nuc, Nuc); gradient = false)
+    worst_center_final = minimum(center_values_final)
+    verbose && @info "Done designing achromatic lens (GPU)" seconds = round(t, digits = 1)
+    verbose && @info "Optimization results" t_opt worst_center_final return_value
+
+    # the settings that determine the design (find_matching_design matches on them)
+    design_settings = (; geoms_init_type, xtol_rel, maxeval, ineq_tol, target_objective)
+    design_seconds = t
+    objective_opt = t_opt
+    results_file = joinpath(run_folder, "results.jld2")
+    @save results_file objective_opt geoms_opt_flat return_value objective_history worst_center_history center_values_final worst_center_final freqs center_zcoord datetime php imghp PSF_scale design_settings design_seconds
+    device === CuArray && _write_backend_note(run_folder)
+    plot_geoms(geoms_opt_flat, php; savefile = "$(run_folder)/geoms.png")
+    plot_objective_function_history(objective_history; savefile = "$(run_folder)/objective_history.png")
+
+    verbose && @info "Saved results" file=results_file
+    (; results_file, run_folder, objective_opt, geoms_opt_flat, return_value, objective_history, worst_center_final, PSF_scale, design_settings)
+end

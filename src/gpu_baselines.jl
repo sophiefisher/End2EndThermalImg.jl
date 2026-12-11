@@ -20,7 +20,7 @@
 # Keys are hashes of plain-text parameter listings (write_param_lines, FNV-1a -- the same scheme as
 # tuning_seed), so the same parameters always give the same folder names, on any machine.
 #
-# Lenses with a spec (UniformLens(), MonochromaticLens()) are found by their spec text, library
+# Lenses with a spec (UniformLens(), MonochromaticLens(), AchromaticLens()) are found by their spec text, library
 # first: a later request never redesigns a lens the library already has, even if inversedesign/ is
 # empty. Lenses without a spec (e.g. an end-to-end result) are found by their geoms hash.
 #
@@ -41,6 +41,7 @@ baselines_root() = "baselines"
 
 lens_kind(::UniformLens) = "uniform"
 lens_kind(::MonochromaticLens) = "monochromatic"
+lens_kind(::AchromaticLens) = "achromatic"
 
 # Full, explicit description of the lens a spec produces in this setup -- every setting written
 # out (not "default"), so a change in a default is a different spec. Matched as text.
@@ -55,6 +56,15 @@ function lens_spec_text(s::MonochromaticLens, php, imghp)
     "spec = MonochromaticLens()\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\n" *
     "design_start = uniform\ntarget_objective = 1.0\n" *
     "wavelength_μm = $(php.wavcen / fc) (centre frequency)\nfocus_depth_μm = $zc (centre PSF depth)\n"
+end
+
+function lens_spec_text(s::AchromaticLens, php, imghp)
+    zcoords = get_PSF_zcoords(imghp)
+    zc = zcoords[cld(length(zcoords), 2)] * php.wavcen
+    "spec = AchromaticLens()\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\nineq_tol = $(s.ineq_tol)\n" *
+    "design_start = uniform\ntarget_objective = 1.0\n" *
+    "objective = max over geoms of min over all $(php.freq_order + 1) Chebyshev frequencies of the raw centre PSF pixel\n" *
+    "wavelengths_μm = $(php.λlb_μm)-$(php.λub_μm)\nfocus_depth_μm = $zc (centre PSF depth)\n"
 end
 
 # Geoms for a spec, NOT via the library: (; geoms, source, design) where design is nothing or
@@ -72,9 +82,30 @@ function lens_geoms(s::MonochromaticLens, php, imghp; device = CuArray, force_re
     else
         verbose && @info "Using monochromatic design from inversedesign/" match
     end
-    saved = JLD2.load(joinpath(match, "results.jld2"))
-    (; geoms = unflatten_square_matrix(saved["geoms_opt_flat"]), source = match,
-       design = (; objective_history = saved["objective_history"], return_value = saved["return_value"], run_folder = match))
+    _designed_lens(match)
+end
+
+function lens_geoms(s::AchromaticLens, php, imghp; device = CuArray, force_redesign = false, verbose = true)
+    settings = (; geoms_init_type = "uniform", xtol_rel = s.xtol_rel, maxeval = s.maxeval, ineq_tol = s.ineq_tol, target_objective = 1.0)
+    match = force_redesign ? nothing : find_matching_design("achromatic", php, imghp; design_settings = settings)
+    if match === nothing
+        verbose && @info "No matching achromatic design in inversedesign/; designing one" s.maxeval s.xtol_rel s.ineq_tol
+        out = design_achromatic_lens_gpu(php, imghp; xtol_rel = s.xtol_rel, maxeval = s.maxeval, ineq_tol = s.ineq_tol, device, verbose)
+        match = out.run_folder
+    else
+        verbose && @info "Using achromatic design from inversedesign/" match
+    end
+    _designed_lens(match)
+end
+
+# objective_opt: the optimum NLopt returned (the best feasible point) -- not the last evaluation,
+# which for the achromatic design's constrained problem can be an infeasible trial point
+function _designed_lens(run_folder)
+    saved = JLD2.load(joinpath(run_folder, "results.jld2"))
+    history = saved["objective_history"]
+    objective_opt = get(saved, "objective_opt", isempty(history) ? NaN : history[end])
+    (; geoms = unflatten_square_matrix(saved["geoms_opt_flat"]), source = run_folder,
+       design = (; objective_history = history, objective_opt, return_value = saved["return_value"], run_folder))
 end
 
 # ---------------------------------------------------------------------------------------------
@@ -270,7 +301,7 @@ function _create_lens_entry(setup, g, geoms, php, imghp; kind, spec_text, source
         println(io, "created = ", created)
         if design !== nothing
             println(io, "design: ", length(design.objective_history), " evaluations, return value ", design.return_value,
-                    ", final objective ", isempty(design.objective_history) ? NaN : design.objective_history[end])
+                    ", optimal objective ", design.objective_opt)
         end
         println(io, isempty(spec_text) ? "spec: none (found by geoms hash)" : "spec:\n" * spec_text)
     end
@@ -560,6 +591,7 @@ function start_lens_spec(opthp::OptimizeHyperParams)
     end
     opthp.geoms_init_type in ("", "uniform") && return UniformLens()
     opthp.geoms_init_type == "monochromatic" && return MonochromaticLens()
+    opthp.geoms_init_type == "achromatic" && return AchromaticLens()
     opthp.geoms_init_type == "loaded" && return (; path = opthp.geoms_init_path)
     error("Unrecognized geoms_init_type: \"$(opthp.geoms_init_type)\"")
 end

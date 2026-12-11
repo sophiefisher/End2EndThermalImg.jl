@@ -342,10 +342,23 @@ stopping criteria; a different value is a different lens (its own library entry)
     xtol_rel::Float64 = 1e-8
 end
 
+"""
+Achromatic lens: maximizes the minimum, over all Chebyshev frequencies, of the raw centre PSF pixel
+at the centre PSF depth (design_achromatic_lens_gpu: epigraph form, max t s.t. t <= PSF_f(centre)
+for every frequency f, LD_MMA from a uniform lens). maxeval / xtol_rel are the design's stopping
+criteria and ineq_tol the constraints' tolerance; a different value is a different lens (its own
+library entry).
+"""
+@with_kw struct AchromaticLens <: AbstractLensSpec
+    maxeval::Int = 2000
+    xtol_rel::Float64 = 1e-8
+    ineq_tol::Float64 = 1e-8
+end
+
 @with_kw struct OptimizeHyperParams
     # Starting lens for the end-to-end optimization: either a lens spec in geoms_init (GPU path,
-    # e.g. UniformLens(), MonochromaticLens()), or the older geoms_init_type string ("uniform",
-    # "monochromatic", "loaded" + geoms_init_path), which the GPU path maps to a spec -- see
+    # e.g. UniformLens(), MonochromaticLens(), AchromaticLens()), or the older geoms_init_type string
+    # ("uniform", "monochromatic", "achromatic", "loaded" + geoms_init_path), which the GPU path maps to a spec -- see
     # start_lens_spec, src/gpu_baselines.jl. Give one or the other.
     geoms_init::Union{Nothing, AbstractLensSpec} = nothing
     geoms_init_type::String = "" # how to initialize the metasurface for the end-to-end

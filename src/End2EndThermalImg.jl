@@ -6,7 +6,7 @@ module End2EndThermalImg
 
     # prepare.jl
     export PhysicsHyperParams, ImagingHyperParams, OptimizeHyperParams, ReconstructionHyperParams, JobHyperParams
-    export TuneHyperParams, EvaluateHyperParams, UniformLens, MonochromaticLens
+    export TuneHyperParams, EvaluateHyperParams, UniformLens, MonochromaticLens, AchromaticLens
     export UniformlyRandomObject, UniformlyRandomTFixedDepthObject, GaussianObject, LoadedObject
     export FixedNoise, RelativeNoise, apply_noise
     export flatten_object, get_wavcen

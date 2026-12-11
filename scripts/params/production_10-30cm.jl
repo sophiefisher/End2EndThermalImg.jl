@@ -17,7 +17,8 @@
 # baselines/10-30cm_fo40_z65_<hash>/, with PSF_scale from the uniform lens. Rough costs on one V100
 # (reconstructions ~20-40 s each here):
 #   - tuning one lens (tunehp: 25-point sweep + up to 40 Nelder-Mead steps, 6 draws each): ~2-4 h
-#   - designing the monochromatic lens (2000 iterations): ~15 min
+#   - designing the monochromatic lens (2000 iterations): ~15 min; the achromatic lens (max-min
+#     over all frequencies, up to 2000 iterations): not yet timed on the GPU
 #   - end-of-run evaluation (evalhp): ~1.5 h of test-set scoring, plus tuning any baseline not yet in
 #     the library and re-tuning the final lens (~2-4 h each). Tuning the baselines beforehand
 #     (cluster_scripts/run_tune_baseline_gpu.sh) keeps this off the end-to-end job.
@@ -141,7 +142,7 @@ tunehp = TuneHyperParams(
 evalhp = EvaluateHyperParams(
     K = 24,                         # test-set draws, the same for every category
     seed = 2,                       # separate from the tuning set
-    baselines = [UniformLens(), MonochromaticLens()],
+    baselines = [UniformLens(), MonochromaticLens(), AchromaticLens()],
     retune_final = true,            # also score the final lens with re-tuned α/β
     include_initial = true,         # and the starting point, if it differs from every baseline
     n_examples = 3,                 # test draws shown as reconstruction comparisons (+ MIT, Gaussian)

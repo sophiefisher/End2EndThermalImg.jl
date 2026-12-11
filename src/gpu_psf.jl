@@ -202,31 +202,54 @@ gpu_Δgeoms(pm::GPUPSFModel, gim::GPUImager, ΔPSF) = gpu_Δgeoms_from_ΔPSF(pm,
 # The same, for any model (no GPUImager needed): at the geoms of the last gpu_far_fields! /
 # gpu_compute_fftPSFs! call.
 function gpu_Δgeoms_from_ΔPSF(pm::GPUPSFModel, ΔPSF)
-    Nuc, Nfar, nZ, nF, b, psfN = pm.Nuc, pm.Nfar, pm.nZ, pm.nF, pm.binN, pm.psfN
-    zc = _to_device(pm, reshape(pm.zc, 1, 1, nZ))
+    zc = _to_device(pm, reshape(pm.zc, 1, 1, pm.nZ))
     Δg = similar(pm.x0)
     fill!(Δg, 0)
-    for iF in 1:nF
-        ΔP = reshape(ΔPSF[:, :, iF:nF:nF*nZ], 1, psfN, 1, psfN, nZ)   # copy: contiguous for reshape
-        farF = reshape(view(pm.far, :, :, :, iF), b, psfN, b, psfN, nZ)
-        # Δfar = 2 far ⊙ c_f repeat(ΔPSF), all depths at once
-        Δfar = reshape((2 * pm.psf_factor[iF]) .* farF .* ΔP, Nfar, Nfar, nZ)
-        Δt = similar(pm.cbuf[1]); fill!(Δt, 0)
-        for zr in _zchunks(pm)
-            m = length(zr)
-            # crop'(Δfar): into the crop region, rest of the buffer zero
-            fill!(pm.nearbuf, 0)
-            view(pm.nearbuf, Nuc+1:Nuc+Nfar, Nuc+1:Nuc+Nfar, 1:m) .= view(Δfar, :, :, zr)
-            pm.plan_fwd * pm.nearbuf
-            pm.nearbuf .*= conj.(view(pm.Kn2f, :, :, iF))
-            pm.plan_inv * pm.nearbuf
-            Δt .+= dropdims(sum(conj.(efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), view(zc, :, :, zr), pm.kinc[iF])) .*
-                                view(pm.nearbuf, 1:Nuc, 1:Nuc, 1:m); dims = 3); dims = 3)
-        end
-        ds = _clenshaw!(pm, pm.x0, view(pm.dcoefs, :, iF))
-        Δg .+= real.(conj.(ds) .* Δt)
+    for iF in 1:pm.nF
+        _add_Δgeoms_freq!(Δg, pm, ΔPSF, iF, zc)
     end
     Array(Δg)
+end
+
+# The same adjoint, but each frequency's contribution kept separate: returns a host
+# Nuc x Nuc x nF array whose [:, :, iF] is frequency iF's share of gpu_Δgeoms_from_ΔPSF (which is
+# their sum). For objectives with one term per frequency whose gradients are needed individually,
+# e.g. the per-frequency constraints of design_achromatic_lens_gpu. Same cost as
+# gpu_Δgeoms_from_ΔPSF.
+function gpu_Δgeoms_per_freq(pm::GPUPSFModel, ΔPSF)
+    zc = _to_device(pm, reshape(pm.zc, 1, 1, pm.nZ))
+    out = Array{Float64}(undef, pm.Nuc, pm.Nuc, pm.nF)
+    Δg = similar(pm.x0)
+    for iF in 1:pm.nF
+        fill!(Δg, 0)
+        _add_Δgeoms_freq!(Δg, pm, ΔPSF, iF, zc)
+        out[:, :, iF] .= Array(Δg)
+    end
+    out
+end
+
+# Adds frequency iF's term of the adjoint (all its depths) into the device array Δg.
+function _add_Δgeoms_freq!(Δg, pm::GPUPSFModel, ΔPSF, iF, zc)
+    Nuc, Nfar, nZ, nF, b, psfN = pm.Nuc, pm.Nfar, pm.nZ, pm.nF, pm.binN, pm.psfN
+    ΔP = reshape(ΔPSF[:, :, iF:nF:nF*nZ], 1, psfN, 1, psfN, nZ)   # copy: contiguous for reshape
+    farF = reshape(view(pm.far, :, :, :, iF), b, psfN, b, psfN, nZ)
+    # Δfar = 2 far ⊙ c_f repeat(ΔPSF), all depths at once
+    Δfar = reshape((2 * pm.psf_factor[iF]) .* farF .* ΔP, Nfar, Nfar, nZ)
+    Δt = similar(pm.cbuf[1]); fill!(Δt, 0)
+    for zr in _zchunks(pm)
+        m = length(zr)
+        # crop'(Δfar): into the crop region, rest of the buffer zero
+        fill!(pm.nearbuf, 0)
+        view(pm.nearbuf, Nuc+1:Nuc+Nfar, Nuc+1:Nuc+Nfar, 1:m) .= view(Δfar, :, :, zr)
+        pm.plan_fwd * pm.nearbuf
+        pm.nearbuf .*= conj.(view(pm.Kn2f, :, :, iF))
+        pm.plan_inv * pm.nearbuf
+        Δt .+= dropdims(sum(conj.(efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), view(zc, :, :, zr), pm.kinc[iF])) .*
+                            view(pm.nearbuf, 1:Nuc, 1:Nuc, 1:m); dims = 3); dims = 3)
+    end
+    ds = _clenshaw!(pm, pm.x0, view(pm.dcoefs, :, iF))
+    Δg .+= real.(conj.(ds) .* Δt)
+    Δg
 end
 
 # Adjoint-side of the outer gradient on the device: returns Φ = Λ_dot_dFdo(...) (backward.jl) and
