@@ -9,7 +9,9 @@
 #       psf_scale.jld2, psf_scale.txt            PSF_scale from the uniform lens, used for every lens
 #       <kind>_<geoms hash>/                     LENS: e.g. uniform_7b21d4aa, monochromatic_e18c22f0
 #         lens.txt, lens.jld2                    spec (if any), geoms hash, source, design history
-#         geoms.jld2, geoms.png, design_objective_history.png, PSFs_mosaic_{raw,normalized}.png
+#         geoms.jld2, geoms.png, design_objective_history.png,
+#         PSFs_mosaic_crop48_{raw,normalized}.png (48×48 px around the focal spot, linear),
+#         PSFs_mosaic_full_log.png (full frame, 4×4-averaged, log scale, raw)
 #         COMPLETE
 #         tune_K<K>_seed<seed>_<hash>/           TUNING: all of TuneHyperParams
 #           tune.txt, sweep.csv, refine.csv, sweep_heatmap.png, refine_history.png,
@@ -276,12 +278,14 @@ function _create_lens_entry(setup, g, geoms, php, imghp; kind, spec_text, source
     isempty(design_history) || plot_objective_function_history(design_history; savefile = joinpath(dir, "design_objective_history.png"))
     gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
     PSFs = gpu_PSFs_at(g, geoms)
+    lens_title = "$kind lens ($geoms_hash), PSF_scale = $(round(setup.PSF_scale, sigdigits = 4))"
     for normalize in (false, true)
-        plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; normalize,
-            title = "$kind lens ($geoms_hash), PSF_scale = $(round(setup.PSF_scale, sigdigits = 4)), " *
-                    (normalize ? "each PSF divided by its total" : "raw"),
-            savefile = joinpath(dir, "PSFs_mosaic_$(normalize ? "normalized" : "raw").png"))
+        plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; crop = 48, normalize,
+            title = "$lens_title, " * (normalize ? "each PSF divided by its total" : "raw"),
+            savefile = joinpath(dir, "PSFs_mosaic_crop48_$(normalize ? "normalized" : "raw").png"))
     end
+    plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; crop = typemax(Int), bin = 4, log_scale = true,
+        title = "$lens_title, raw", savefile = joinpath(dir, "PSFs_mosaic_full_log.png"))
     _mark_complete(dir)
     verbose && @info "Created lens entry" dir
     _load_lens(dir)

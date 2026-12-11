@@ -338,34 +338,53 @@ function plot_image(image, imghp; figsize_x = DEFAULT_FIGSIZE_X, figsize_y = DEF
     return fig, ax
 end
 
-# Every PSF of a lens (all wavelengths × all depths) in one figure: each panel a crop×crop window
-# around the focal spot (the brightest pixel of the summed PSFs), wavelength down the rows and
-# object distance across the columns (both sorted ascending), on one shared linear color scale.
-# Drawn as a single mosaic image rather than hundreds of axes, so it stays readable and fast even
-# for 41 × 65 PSFs. normalize = true divides each PSF by its own total first (shape only); false
-# shows raw values (shape and brightness). PSFs: the nF × nZ Matrix{Matrix} of gpu_PSFs_grid.
-function plot_PSFs_mosaic(PSFs, PSF_zcoords, freqs, php; crop = 16, normalize = false, title = "", savefile = "")
+# Every PSF of a lens (all wavelengths × all depths) in one figure, wavelength down the rows and
+# object distance across the columns (both sorted ascending), on one shared color scale. Drawn as
+# a single mosaic image rather than hundreds of axes, so it stays readable and fast even for
+# 41 × 65 PSFs. PSFs: the nF × nZ Matrix{Matrix} of gpu_PSFs_grid.
+#   crop       each panel is a crop×crop window around the focal spot (the brightest pixel of the
+#              summed PSFs, the same window for every panel); crop >= the PSF size shows the full frame
+#   bin        average bin×bin pixel blocks after cropping (e.g. 4 for a full-frame overview, so the
+#              figure stays a few MB); 1 = every pixel
+#   normalize  true: divide each PSF by its own (full-frame) total first -- shape only; false: raw
+#              values -- shape and brightness
+#   log_scale  log10 color scale, from the 1st percentile of the shown values (but at most
+#              max_decades below the maximum) up to the maximum; false: linear from 0
+# The view (crop / full frame, binning, scale) is always added as a second title line.
+function plot_PSFs_mosaic(PSFs, PSF_zcoords, freqs, php; crop = 48, bin = 1, normalize = false, log_scale = false,
+                          max_decades = 6, title = "", savefile = "")
     nF, nZ = size(PSFs)
     N = size(PSFs[1], 1)
     dist_m = [-z * php.wavcen / 1e6 for z in PSF_zcoords]
     λ_μm = [php.wavcen / f for f in freqs]
     pz, pf = sortperm(dist_m), sortperm(λ_μm)
-    c = min(crop, N)
+    cw = min(crop, N)                                # crop window, in PSF pixels
     i0, j0 = Tuple(argmax(sum(PSFs)))
-    r0 = clamp(i0 - c ÷ 2, 1, N - c + 1)
-    s0 = clamp(j0 - c ÷ 2, 1, N - c + 1)
+    r0 = clamp(i0 - cw ÷ 2, 1, N - cw + 1)
+    s0 = clamp(j0 - cw ÷ 2, 1, N - cw + 1)
+    c = cw ÷ bin                                     # panel size, in plotted pixels
     gap = c >= 30 ? 4 : 2
+    blockavg(A) = bin == 1 ? A : [sum(@view A[(i-1)*bin+1:i*bin, (j-1)*bin+1:j*bin]) / bin^2 for i in 1:c, j in 1:c]
     M = fill(NaN, nF * (c + gap) - gap, nZ * (c + gap) - gap)
     for (a, iF) in enumerate(pf), (b, iZ) in enumerate(pz)
         A = PSFs[iF, iZ]
         normalize && (A = A ./ sum(A))
-        M[(a-1)*(c+gap)+1:(a-1)*(c+gap)+c, (b-1)*(c+gap)+1:(b-1)*(c+gap)+c] = A[r0:r0+c-1, s0:s0+c-1]
+        M[(a-1)*(c+gap)+1:(a-1)*(c+gap)+c, (b-1)*(c+gap)+1:(b-1)*(c+gap)+c] = blockavg(A[r0:r0+cw-1, s0:s0+cw-1])
     end
-    vmax = maximum(filter(!isnan, M))
+    vals = filter(!isnan, M)
+    vmax = maximum(vals)
+    if log_scale
+        vmin = max(quantile(filter(>(0), vals), 0.01), vmax / 10.0^max_decades)
+        vmin < vmax || (vmin = vmax / 10)
+        M = map(x -> isnan(x) ? NaN : log10(max(x, vmin)), M)
+        vmin, vmax = log10(vmin), log10(vmax)
+    else
+        vmin = 0.0
+    end
     panel = 0.28 * c / 16                       # inches per panel
     fig, ax = subplots(figsize = (max(4.0, nZ * panel) + 2.5, max(3.0, nF * panel) + 1.5))
     cmap = get_cmap("inferno").copy(); cmap.set_bad("white")
-    im = ax.imshow(M, cmap = cmap, vmin = 0, vmax = vmax, interpolation = "nearest")
+    im = ax.imshow(M, cmap = cmap, vmin = vmin, vmax = vmax, interpolation = "nearest")
     centers(n) = [(k - 1) * (c + gap) + (c - 1) / 2 for k in 1:n]
     zstep = max(1, cld(nZ, 25)); fstep = max(1, cld(nF, 45))  # thin the tick labels for big grids
     ax.set_yticks(centers(nF)[1:fstep:end]); ax.set_yticklabels([string(round(l, digits = 3)) for l in λ_μm[pf][1:fstep:end]])
@@ -374,9 +393,12 @@ function plot_PSFs_mosaic(PSFs, PSF_zcoords, freqs, php; crop = 16, normalize = 
     ax.set_xlabel("object distance (m)"); ax.set_ylabel("λ (μm)")
     ax.tick_params(length = 0)
     for sp in ("top", "right", "bottom", "left"); ax.spines[sp].set_visible(false); end
-    fig.colorbar(im, ax = ax, shrink = 0.5, pad = 0.02,
-        label = normalize ? "fraction of PSF energy per pixel" : "raw PSF value")
-    ax.set_title(isempty(title) ? "$(c)×$(c) px around the focal spot" : title, pad = 40)
+    quantity = normalize ? "fraction of PSF energy per pixel" : "raw PSF value"
+    bin > 1 && (quantity *= " ($(bin)×$(bin)-pixel average)")
+    fig.colorbar(im, ax = ax, shrink = 0.5, pad = 0.02, label = log_scale ? "log10($quantity)" : quantity)
+    view = (cw >= N ? "full frame, $(N)×$(N) px" : "$(cw)×$(cw) px around the focal spot") *
+           (bin > 1 ? ", shown $(bin)×$(bin)-averaged" : "") * (log_scale ? ", log color scale" : ", linear color scale")
+    ax.set_title(isempty(title) ? view : "$title\n$view", pad = 40)
     isempty(savefile) || fig.savefig(savefile, dpi = 150, bbox_inches = "tight")
     plotclose()
     nothing
