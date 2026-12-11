@@ -125,9 +125,13 @@ rechp = ReconstructionHyperParams(
 tunehp = TuneHyperParams(
     K = 6,                          # tuning-set draws; score = mean L over them
     seed = 1,
-    α_range = (1e-10, 1e-2),        # broad sweep, log-spaced; also the refinement's bounds
-    β_range = (1e-15, 1e-7),
-    points_per_decade = 0.5,        # one point every 2 decades -> 5 × 5 grid
+    # Zoomed sweep, log-spaced; also the refinement's bounds. A first broad sweep (α 1e-10..1e-2,
+    # β 1e-15..1e-7, every 2 decades; tuning folder tune_K6_seed1_6a3233a6) put the monochromatic
+    # lens's optimum near α ≈ 1e-3 with β at the 1e-7 upper edge, L clearly worse for α <= 1e-4 or
+    # >= 1e-2, and nearly flat in β below 1e-7 -- so this range brackets α and extends β upward.
+    α_range = (1e-5, 1e-1),
+    β_range = (1e-9, 1e-5),
+    points_per_decade = 1,          # one point every decade -> 5 × 5 grid
     refine = :nelder_mead,          # derivative-free, in log10 α / log10 β, from the best grid point
     refine_maxeval = 40,
     refine_xtol_log = 0.05          # stop when steps change α, β by < ~5%
