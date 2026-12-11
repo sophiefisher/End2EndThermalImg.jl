@@ -259,17 +259,31 @@ function _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_ini
     end
 
     plot_geoms_comparison(geoms_init_flat, geoms_final_flat, php; savefile = "$(run_folder)/geoms_comparison.png")
-    PSF_vmin = minimum(minimum(minimum.(PSFs)) for PSFs in (PSFs_initial, PSFs_final))
-    PSF_vmax = maximum(maximum(maximum.(PSFs)) for PSFs in (PSFs_initial, PSFs_final))
-    plot_PSFs_grid(PSFs_initial, g.PSF_zcoords, g.freqs; vmin = PSF_vmin, vmax = PSF_vmax,
-        extra_title = "initial", savefile = "$(run_folder)/PSFs_initial.png")
-    plot_PSFs_grid(PSFs_final, g.PSF_zcoords, g.freqs; vmin = PSF_vmin, vmax = PSF_vmax,
-        extra_title = "final", savefile = "$(run_folder)/PSFs_final.png")
+    _gpu_save_PSF_mosaics(g, run_folder, PSFs_initial, PSFs_final, php)
     nothing
 end
 
+# PSF mosaics (raw) of the initial lens and a later one (name "final", or "checkpoint" for a
+# checkpoint report), each pair on one shared color scale so they compare directly:
+#   PSFs_{initial,<name>}_crop48.png    48×48 px around the later lens's focal spot, linear
+#   PSFs_{initial,<name>}_full_log.png  full frame, 4×4-averaged, log scale
+function _gpu_save_PSF_mosaics(g, run_folder, PSFs_initial, PSFs_later, php; name = "final", label = "final lens")
+    center = Tuple(argmax(sum(PSFs_later)))     # the same crop window for both
+    for (suffix, view) in (("crop48", (; crop = 48, bin = 1, log_scale = false, center)),
+                           ("full_log", (; crop = typemax(Int), bin = 4, log_scale = true, center)))
+        vrange = PSFs_mosaic_vrange((PSFs_initial, PSFs_later), g.PSF_zcoords, g.freqs, php; view...)
+        for (n, lab, other, PSFs) in (("initial", "initial lens", name, PSFs_initial), (name, label, "initial", PSFs_later))
+            plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; view..., vrange,
+                title = "$lab, raw (color scale shared with PSFs_$(other)_$suffix.png)",
+                savefile = joinpath(run_folder, "PSFs_$(n)_$suffix.png"))
+        end
+    end
+end
+
 # GPU analogue of save_checkpoint_report (src/optimize.jl) -- same artifacts and file names (see its
-# comment). Works on any run folder (CPU or GPU run), since it only needs results.jld2.
+# comment), except the PSFs, which are drawn as mosaics (_gpu_save_PSF_mosaics:
+# PSFs_{initial,checkpoint}_{crop48,full_log}.png) instead of PSFs_{initial,checkpoint}.png grids.
+# Works on any run folder (CPU or GPU run), since it only needs results.jld2.
 function save_checkpoint_report_gpu(g, run_folder, iteration, geoms_init_flat, geoms_opt_flat, α_opt, β_opt, jhp::JobHyperParams;
     extra_test_objects::Vector{<:Pair{String, <:AbstractObjectType}} = Pair{String, AbstractObjectType}[], verbose = true)
     @unpack php, imghp = jhp
@@ -289,12 +303,8 @@ function save_checkpoint_report_gpu(g, run_folder, iteration, geoms_init_flat, g
 
     plot_geoms_comparison(geoms_init_flat, geoms_opt_flat, php;
         final_label = "checkpoint (iteration $iteration)", savefile = "$(run_folder)/geoms_comparison_checkpoint.png")
-    PSF_vmin = minimum(minimum(minimum.(PSFs)) for PSFs in (PSFs_initial, PSFs_checkpoint))
-    PSF_vmax = maximum(maximum(maximum.(PSFs)) for PSFs in (PSFs_initial, PSFs_checkpoint))
-    plot_PSFs_grid(PSFs_initial, g.PSF_zcoords, g.freqs; vmin = PSF_vmin, vmax = PSF_vmax,
-        extra_title = "initial", savefile = "$(run_folder)/PSFs_initial.png")
-    plot_PSFs_grid(PSFs_checkpoint, g.PSF_zcoords, g.freqs; vmin = PSF_vmin, vmax = PSF_vmax,
-        extra_title = "checkpoint @ iteration $iteration", savefile = "$(run_folder)/PSFs_checkpoint.png")
+    _gpu_save_PSF_mosaics(g, run_folder, PSFs_initial, PSFs_checkpoint, php;
+        name = "checkpoint", label = "checkpoint lens (iteration $iteration)")
 
     verbose && @info "Saved checkpoint report" run_folder iteration
     nothing

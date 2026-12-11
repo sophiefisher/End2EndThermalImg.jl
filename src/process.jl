@@ -338,6 +338,47 @@ function plot_image(image, imghp; figsize_x = DEFAULT_FIGSIZE_X, figsize_y = DEF
     return fig, ax
 end
 
+# The mosaic image M (NaN in the gaps) and its layout, shared by plot_PSFs_mosaic and
+# PSFs_mosaic_vrange.
+function _mosaic_layout(PSFs, PSF_zcoords, freqs, php; crop, bin, normalize, center)
+    nF, nZ = size(PSFs)
+    N = size(PSFs[1], 1)
+    dist_m = [-z * php.wavcen / 1e6 for z in PSF_zcoords]
+    λ_μm = [php.wavcen / f for f in freqs]
+    pz, pf = sortperm(dist_m), sortperm(λ_μm)
+    cw = min(crop, N)                                # crop window, in PSF pixels
+    i0, j0 = center === nothing ? Tuple(argmax(sum(PSFs))) : center
+    r0 = clamp(i0 - cw ÷ 2, 1, N - cw + 1)
+    s0 = clamp(j0 - cw ÷ 2, 1, N - cw + 1)
+    c = cw ÷ bin                                     # panel size, in plotted pixels
+    gap = c >= 30 ? 4 : 2
+    blockavg(A) = bin == 1 ? A : [sum(@view A[(i-1)*bin+1:i*bin, (j-1)*bin+1:j*bin]) / bin^2 for i in 1:c, j in 1:c]
+    M = fill(NaN, nF * (c + gap) - gap, nZ * (c + gap) - gap)
+    for (a, iF) in enumerate(pf), (b, iZ) in enumerate(pz)
+        A = PSFs[iF, iZ]
+        normalize && (A = A ./ sum(A))
+        M[(a-1)*(c+gap)+1:(a-1)*(c+gap)+c, (b-1)*(c+gap)+1:(b-1)*(c+gap)+c] = blockavg(A[r0:r0+cw-1, s0:s0+cw-1])
+    end
+    (; M, c, gap, cw, N, nF, nZ, λ_μm, dist_m, pf, pz)
+end
+
+function _mosaic_auto_range(vals, log_scale, max_decades)
+    vmax = maximum(vals)
+    log_scale || return (0.0, vmax)
+    vmin = max(quantile(filter(>(0), vals), 0.01), vmax / 10.0^max_decades)
+    vmin < vmax || (vmin = vmax / 10)
+    (vmin, vmax)
+end
+
+# One color range for several mosaics drawn with the same view settings (e.g. a run's initial and
+# final PSFs), chosen the way plot_PSFs_mosaic chooses its own but over all of their shown values.
+# Pass it to each plot_PSFs_mosaic call as vrange, with the same center.
+function PSFs_mosaic_vrange(PSF_sets, PSF_zcoords, freqs, php; crop = 48, bin = 1, normalize = false, log_scale = false,
+                            max_decades = 6, center = nothing)
+    vals = reduce(vcat, [filter(!isnan, _mosaic_layout(P, PSF_zcoords, freqs, php; crop, bin, normalize, center).M) for P in PSF_sets])
+    _mosaic_auto_range(vals, log_scale, max_decades)
+end
+
 # Every PSF of a lens (all wavelengths × all depths) in one figure, wavelength down the rows and
 # object distance across the columns (both sorted ascending), on one shared color scale. Drawn as
 # a single mosaic image rather than hundreds of axes, so it stays readable and fast even for
@@ -350,36 +391,18 @@ end
 #              values -- shape and brightness
 #   log_scale  log10 color scale, from the 1st percentile of the shown values (but at most
 #              max_decades below the maximum) up to the maximum; false: linear from 0
+#   center     (row, col) the crop window is centred on (default: the brightest pixel of the summed
+#              PSFs) -- pass the same one to plots that should show the same region
+#   vrange     (vmin, vmax) color range in PSF units (default: chosen from these PSFs as above) --
+#              e.g. from PSFs_mosaic_vrange, to put several mosaics on one shared scale
 # The view (crop / full frame, binning, scale) is always added as a second title line.
 function plot_PSFs_mosaic(PSFs, PSF_zcoords, freqs, php; crop = 48, bin = 1, normalize = false, log_scale = false,
-                          max_decades = 6, title = "", savefile = "")
-    nF, nZ = size(PSFs)
-    N = size(PSFs[1], 1)
-    dist_m = [-z * php.wavcen / 1e6 for z in PSF_zcoords]
-    λ_μm = [php.wavcen / f for f in freqs]
-    pz, pf = sortperm(dist_m), sortperm(λ_μm)
-    cw = min(crop, N)                                # crop window, in PSF pixels
-    i0, j0 = Tuple(argmax(sum(PSFs)))
-    r0 = clamp(i0 - cw ÷ 2, 1, N - cw + 1)
-    s0 = clamp(j0 - cw ÷ 2, 1, N - cw + 1)
-    c = cw ÷ bin                                     # panel size, in plotted pixels
-    gap = c >= 30 ? 4 : 2
-    blockavg(A) = bin == 1 ? A : [sum(@view A[(i-1)*bin+1:i*bin, (j-1)*bin+1:j*bin]) / bin^2 for i in 1:c, j in 1:c]
-    M = fill(NaN, nF * (c + gap) - gap, nZ * (c + gap) - gap)
-    for (a, iF) in enumerate(pf), (b, iZ) in enumerate(pz)
-        A = PSFs[iF, iZ]
-        normalize && (A = A ./ sum(A))
-        M[(a-1)*(c+gap)+1:(a-1)*(c+gap)+c, (b-1)*(c+gap)+1:(b-1)*(c+gap)+c] = blockavg(A[r0:r0+cw-1, s0:s0+cw-1])
-    end
-    vals = filter(!isnan, M)
-    vmax = maximum(vals)
+                          max_decades = 6, center = nothing, vrange = nothing, title = "", savefile = "")
+    (; M, c, gap, cw, N, nF, nZ, λ_μm, dist_m, pf, pz) = _mosaic_layout(PSFs, PSF_zcoords, freqs, php; crop, bin, normalize, center)
+    vmin, vmax = vrange === nothing ? _mosaic_auto_range(filter(!isnan, M), log_scale, max_decades) : vrange
     if log_scale
-        vmin = max(quantile(filter(>(0), vals), 0.01), vmax / 10.0^max_decades)
-        vmin < vmax || (vmin = vmax / 10)
         M = map(x -> isnan(x) ? NaN : log10(max(x, vmin)), M)
         vmin, vmax = log10(vmin), log10(vmax)
-    else
-        vmin = 0.0
     end
     panel = 0.28 * c / 16                       # inches per panel
     fig, ax = subplots(figsize = (max(4.0, nZ * panel) + 2.5, max(3.0, nF * panel) + 1.5))
