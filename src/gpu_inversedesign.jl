@@ -196,7 +196,7 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
 
     # result[f] = t - PSF_f(centre) <= 0; grad[j, f] = ∂result[f]/∂x[j] (NLopt.jl's layout)
     function constraints(result, x, grad)
-        geoms = reshape(view(x, 1:n), Nuc, Nuc)
+        geoms = reshape(x[1:n], Nuc, Nuc)   # a plain Matrix (copy): a reshaped view can't be uploaded to a CuArray without scalar indexing
         vals, G = gpu_achromatic_centers(pm, geoms; gradient = length(grad) > 0)
         result .= x[end] .- vals
         push!(worst_center_history, minimum(vals))
