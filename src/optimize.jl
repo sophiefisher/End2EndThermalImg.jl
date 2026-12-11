@@ -64,6 +64,8 @@ function train_outer_optimization_distributed(geoms, α, β, freqs, weights, dri
     @unpack php, imghp, opthp, rechp = jhp
 
     model = (; geoms = copy(geoms), logα = [log(α)], logβ = [log(β)])
+    (opthp.learning_rate_αβ === nothing || opthp.learning_rate_αβ == opthp.learning_rate) ||
+        error("opthp.learning_rate_αβ is only supported on the GPU path (train_outer_optimization_gpu)")
     tree = Optimisers.setup(Optimisers.Adam(opthp.learning_rate), model)
 
     history = NamedTuple[]

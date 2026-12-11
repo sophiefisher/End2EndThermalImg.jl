@@ -406,6 +406,12 @@ function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, psf, jhp::J
 
     model = (; geoms = copy(geoms), logα = [log(α)], logβ = [log(β)])
     tree = optimizer_state === nothing ? Optimisers.setup(Optimisers.Adam(opthp.learning_rate), model) : optimizer_state
+    # learning rates from opthp (also for a restored Adam state, whose moments are kept): geoms at
+    # learning_rate, log α / log β at learning_rate_αβ (default: the same)
+    Optimisers.adjust!(tree.geoms, opthp.learning_rate)
+    lr_αβ = something(opthp.learning_rate_αβ, opthp.learning_rate)
+    Optimisers.adjust!(tree.logα, lr_αβ)
+    Optimisers.adjust!(tree.logβ, lr_αβ)
     history = NamedTuple[history...]
     start_iteration <= opthp.maxeval || error("start_iteration $start_iteration is past opthp.maxeval = $(opthp.maxeval)")
 
