@@ -11,6 +11,7 @@
 #         lens.txt, lens.jld2                    spec (if any), geoms hash, source, design history
 #         geoms.jld2, geoms.png, design_objective_history.png,
 #         PSFs_mosaic_crop48_{raw,normalized}.png (48×48 px around the focal spot, linear),
+#         PSFs_mosaic_full_{raw,normalized}.png (full frame, 4×4-averaged, linear),
 #         PSFs_mosaic_full_log.png (full frame, 4×4-averaged, log scale, raw)
 #         COMPLETE
 #         tune_K<K>_seed<seed>_<hash>/           TUNING: all of TuneHyperParams
@@ -279,10 +280,10 @@ function _create_lens_entry(setup, g, geoms, php, imghp; kind, spec_text, source
     gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
     PSFs = gpu_PSFs_at(g, geoms)
     lens_title = "$kind lens ($geoms_hash), PSF_scale = $(round(setup.PSF_scale, sigdigits = 4))"
-    for normalize in (false, true)
-        plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; crop = 48, normalize,
+    for normalize in (false, true), (suffix, view) in (("crop48", (; crop = 48, bin = 1)), ("full", (; crop = typemax(Int), bin = 4)))
+        plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; view..., normalize,
             title = "$lens_title, " * (normalize ? "each PSF divided by its total" : "raw"),
-            savefile = joinpath(dir, "PSFs_mosaic_crop48_$(normalize ? "normalized" : "raw").png"))
+            savefile = joinpath(dir, "PSFs_mosaic_$(suffix)_$(normalize ? "normalized" : "raw").png"))
     end
     plot_PSFs_mosaic(PSFs, g.PSF_zcoords, g.freqs, php; crop = typemax(Int), bin = 4, log_scale = true,
         title = "$lens_title, raw", savefile = joinpath(dir, "PSFs_mosaic_full_log.png"))
