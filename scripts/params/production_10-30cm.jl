@@ -16,7 +16,7 @@
 # Baseline library (GPU path): with these settings, everything below lives in one setup folder,
 # baselines/10-30cm_fo40_z65_<hash>/, with PSF_scale from the uniform lens. Rough costs on one V100
 # (reconstructions ~20-40 s each here):
-#   - tuning one lens (tunehp: 25-point sweep + up to 40 Nelder-Mead steps, 6 draws each): ~2-4 h
+#   - tuning one lens (tunehp: 42-point sweep + up to 40 Nelder-Mead steps, 6 draws each): ~2-4 h
 #   - designing the monochromatic lens (2000 iterations): ~15 min
 #   - end-of-run evaluation (evalhp): ~1.5 h of test-set scoring, plus tuning any baseline not yet in
 #     the library and re-tuning the final lens (~2-4 h each). Tuning the baselines beforehand
@@ -125,13 +125,19 @@ rechp = ReconstructionHyperParams(
 tunehp = TuneHyperParams(
     K = 6,                          # tuning-set draws; score = mean L over them
     seed = 1,
-    # Zoomed sweep, log-spaced; also the refinement's bounds. A first broad sweep (α 1e-10..1e-2,
-    # β 1e-15..1e-7, every 2 decades; tuning folder tune_K6_seed1_6a3233a6) put the monochromatic
-    # lens's optimum near α ≈ 1e-3 with β at the 1e-7 upper edge, L clearly worse for α <= 1e-4 or
-    # >= 1e-2, and nearly flat in β below 1e-7 -- so this range brackets α and extends β upward.
-    α_range = (1e-5, 1e-1),
-    β_range = (1e-9, 1e-5),
-    points_per_decade = 1,          # one point every decade -> 5 × 5 grid
+    # Broad sweep, log-spaced; also the refinement's bounds. One range has to serve both the
+    # baselines and the end-of-run re-tuning of the end-to-end lens (evalhp.retune_final), and the
+    # pre-tuned baselines are only reused if this whole block matches. History at 10-30 cm:
+    #   - α 1e-10..1e-2, β 1e-15..1e-7, every 2 decades (tune_K6_seed1_6a3233a6): monochromatic
+    #     optimum near α ≈ 1e-3 with β at the 1e-7 upper edge
+    #   - α 1e-5..1e-1, β 1e-9..1e-5, every decade (tune_K6_seed1_e932d703): monochromatic
+    #     α = 6.0e-4, uniform α = 0.051, both with β at the 1e-5 upper edge and L still falling in β
+    # And at 1-2 m the re-tuned end-to-end lenses landed 2-5 decades below the monochromatic lens's
+    # α/β (α ≈ 3e-8..7e-7, β ≈ 2e-12..1e-11). So: the old lower bounds, extended upward past where
+    # the baselines' L levels off.
+    α_range = (1e-10, 1e0),
+    β_range = (1e-15, 1e-3),
+    points_per_decade = 0.5,        # one point every 2 decades -> 6 (α) × 7 (β) grid
     refine = :nelder_mead,          # derivative-free, in log10 α / log10 β, from the best grid point
     refine_maxeval = 40,
     refine_xtol_log = 0.05          # stop when steps change α, β by < ~5%
