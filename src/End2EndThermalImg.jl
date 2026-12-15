@@ -83,6 +83,7 @@ module End2EndThermalImg
     include("surrogate.jl")
     include("inversedesign.jl")
     include("diagnostics.jl")
+    include("mma.jl")
     # Single-GPU inner-loop implementation (branch features/gpu-acceleration). CUDA is a hard
     # dependency on this branch for simplicity; loading it on a machine without a GPU is harmless
     # (CUDA.functional() is just false). To be turned into an optional package extension before

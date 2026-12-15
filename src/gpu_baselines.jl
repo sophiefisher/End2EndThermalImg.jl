@@ -87,7 +87,9 @@ function lens_geoms(s::MonochromaticLens, php, imghp; device = CuArray, force_re
 end
 
 function lens_geoms(s::AchromaticLens, php, imghp; device = CuArray, force_redesign = false, verbose = true)
-    settings = (; geoms_init_type = "uniform", xtol_rel = s.xtol_rel, maxeval = s.maxeval, ineq_tol = s.ineq_tol, target_objective = 1.0)
+    # optimizer = "gpu_mma": design_achromatic_lens_gpu's default optimizer (src/mma.jl), recorded in its settings
+    settings = (; geoms_init_type = "uniform", xtol_rel = s.xtol_rel, maxeval = s.maxeval, ineq_tol = s.ineq_tol, target_objective = 1.0,
+                  optimizer = "gpu_mma")
     match = force_redesign ? nothing : find_matching_design("achromatic", php, imghp; design_settings = settings)
     if match === nothing
         verbose && @info "No matching achromatic design in inversedesign/; designing one" s.maxeval s.xtol_rel s.ineq_tol
