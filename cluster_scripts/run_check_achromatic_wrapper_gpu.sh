@@ -2,7 +2,6 @@
 
 # Achromatic gradient wrapper variants (one-hot / random ΔPSF, per-frequency / summed, synchronized)
 # against a CPU reference at production size -- see scripts/gpu/check_achromatic_wrapper_gpu.jl, e.g.
-# scripts/gpu/check_achromatic_wrapper_gpu.jl, e.g.
 #   sbatch cluster_scripts/run_check_achromatic_wrapper_gpu.sh
 
 #SBATCH --job-name=check_achromatic_wrapper_gpu
