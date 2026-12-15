@@ -244,8 +244,14 @@ function _add_Δgeoms_freq!(Δg, pm::GPUPSFModel, ΔPSF, iF, zc)
         pm.plan_fwd * pm.nearbuf
         pm.nearbuf .*= conj.(view(pm.Kn2f, :, :, iF))
         pm.plan_inv * pm.nearbuf
-        Δt .+= dropdims(sum(conj.(efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), view(zc, :, :, zr), pm.kinc[iF])) .*
-                            view(pm.nearbuf, 1:Nuc, 1:Nuc, 1:m); dims = 3); dims = 3)
+        # one depth at a time, as a plain broadcast: a sum(...; dims = 3) over the lazy broadcast
+        # (the previous form) returned garbage gradients (~1e20-1e80) on the GPU at
+        # num_unit_cells = 2048 with one depth per chunk, while matching the CPU at 256
+        # (check_achromatic_gradients_gpu.jl, job 6491899)
+        for (j, iz) in enumerate(zr)
+            Δt .+= conj.(efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), pm.zc[iz], pm.kinc[iF])) .*
+                   view(pm.nearbuf, 1:Nuc, 1:Nuc, j)
+        end
     end
     ds = _clenshaw!(pm, pm.x0, view(pm.dcoefs, :, iF))
     Δg .+= real.(conj.(ds) .* Δt)
