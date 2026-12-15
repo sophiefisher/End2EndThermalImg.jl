@@ -11,6 +11,8 @@
 # half a node (20 of 40 cores, 1 of 2 V100s) so two GPU jobs can share a node
 #SBATCH --cpus-per-task=20
 #SBATCH --gres=gpu:volta:1
+# d-14-2-1 has a faulty V100 (GPU index 0, bus 86:00.0: intermittent NaN/Inf/1e306 values) -- avoid it
+#SBATCH --exclude=d-14-2-1
 
 source /etc/profile
 module load anaconda/Python-ML-2025a
