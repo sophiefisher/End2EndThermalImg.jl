@@ -78,6 +78,36 @@ function lens_geoms(s::MonochromaticLens, php, imghp; device = CuArray, force_re
        design = (; objective_history = saved["objective_history"], return_value = saved["return_value"], run_folder = match))
 end
 
+# The library calls lens_geoms with the setup too; specs that don't need it (everything except a
+# hyperspectral lens, whose design depends on the setup's PSF_scale) ignore it.
+lens_geoms(spec::AbstractLensSpec, php, imghp, setup; kwargs...) = lens_geoms(spec, php, imghp; kwargs...)
+
+lens_kind(::HyperspectralLens) = "hyperspectral"
+
+function lens_spec_text(s::HyperspectralLens, php, imghp)
+    ch = hyperspectral_channels(php, imghp, s.n_freqs, s.n_depths)
+    "spec = HyperspectralLens()\nn_freqs = $(s.n_freqs)\nn_depths = $(s.n_depths)\nα = $(s.α)\nntrain = $(s.ntrain)\n" *
+    "seed = $(s.seed)\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\ncg_reltol = $(s.cg_reltol)\ncg_maxiter = $(s.cg_maxiter)\n" *
+    "design_start = uniform\ntraining_objects = uniform [0, 1]\n" *
+    "channel_wavelengths_μm = $(join(ch.λ_μm, ", "))\nchannel_depths_μm = $(join(ch.z_μm, ", "))\n"
+end
+
+function lens_geoms(s::HyperspectralLens, php, imghp, setup; device = CuArray, force_redesign = false, verbose = true)
+    ch = hyperspectral_channels(php, imghp, s.n_freqs, s.n_depths)
+    match = force_redesign ? nothing : find_matching_hyperspectral_design(php, imghp, hyperspectral_design_settings(s, ch, setup.PSF_scale))
+    if match === nothing
+        verbose && @info "No matching hyperspectral design in inversedesign/; designing one" s
+        match = design_hyperspectral_lens_gpu(php, imghp, s, setup.PSF_scale; device, verbose).run_folder
+    else
+        verbose && @info "Using hyperspectral design from inversedesign/" match
+    end
+    saved = JLD2.load(joinpath(match, "results.jld2"))
+    (; geoms = unflatten_square_matrix(saved["geoms_opt_flat"]), source = match,
+       design = (; objective_history = saved["loss_history"], return_value = saved["return_value"], run_folder = match))
+end
+lens_geoms(s::HyperspectralLens, php, imghp; kwargs...) =
+    error("a HyperspectralLens is designed at the setup's PSF_scale -- get it through the library (library_lens), which passes the setup")
+
 # ---------------------------------------------------------------------------------------------
 # hashing, locks, small file helpers
 
@@ -315,7 +345,7 @@ function library_lens(setup, spec::AbstractLensSpec, g, php, imghp; force_redesi
             hit = _find_lens_by_spec(setup.dir, spec_text)
             hit === nothing || return _load_lens(hit)
         end
-        lg = lens_geoms(spec, php, imghp; device, force_redesign, verbose)
+        lg = lens_geoms(spec, php, imghp, setup; device, force_redesign, verbose)
         heartbeat()
         _create_lens_entry(setup, g, lg.geoms, php, imghp; kind = lens_kind(spec), spec_text, source = lg.source, design = lg.design, verbose)
     end

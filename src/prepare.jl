@@ -342,6 +342,26 @@ stopping criteria; a different value is a different lens (its own library entry)
     xtol_rel::Float64 = 1e-8
 end
 
+"""
+Hyperspectral lens (baseline): designed end to end, from a uniform lens, to reconstruct
+n_freqs x n_depths independent (frequency, depth) channels with E2E_Julia's Tikhonov/CG
+reconstruction at a fixed α (design_hyperspectral_lens_gpu, src/gpu_hyperspectral.jl). Channel
+frequencies: the surrogate nodes nearest to an even spacing in wavelength (ends included); depths:
+evenly spaced across the PSF depth range (ends included). Training objects: ntrain cubes of uniform
+[0, 1] intensities drawn with `seed`. Every field is part of the lens's identity (library entry).
+"""
+@with_kw struct HyperspectralLens <: AbstractLensSpec
+    n_freqs::Int = 4
+    n_depths::Int = 4
+    α::Float64                    # fixed Tikhonov weight (no default: chosen per setup, e.g. by an α sweep at the uniform lens)
+    ntrain::Int = 4
+    seed::Int = 1
+    maxeval::Int = 1000
+    xtol_rel::Float64 = 1e-8
+    cg_reltol::Float64 = 1e-8     # CG stops at ‖r‖ ≤ cg_reltol ‖b‖ (1e-6 gave up to 2% gradient error in a finite-difference check, 1e-8 ≤ 0.04%) ...
+    cg_maxiter::Int = 1000        # ... or after cg_maxiter iterations
+end
+
 @with_kw struct OptimizeHyperParams
     # Starting lens for the end-to-end optimization: either a lens spec in geoms_init (GPU path,
     # e.g. UniformLens(), MonochromaticLens()), or the older geoms_init_type string ("uniform",
