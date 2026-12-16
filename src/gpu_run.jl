@@ -73,6 +73,26 @@ function _gpu_reconstruction_plot(g, object, noise, α, β, jhp, extra_title, sa
     result
 end
 
+# on_checkpoint for train_outer_optimization_gpu: at every checkpoint, reconstructs the run's test
+# object (the same seeded object/noise draw as reconstruction_initial/final.png) with the checkpoint's
+# lens and α/β, into run_folder/reconstruction_checkpoint.png (overwritten each time, like the other
+# checkpoint files; the same file name and plot as save_checkpoint_report_gpu's). Costs one PSF
+# computation and one reconstruction per checkpoint (~12 s at production size, ~1.5% of a run at
+# save_every = 25). A failure is logged, not thrown, so it never stops training.
+function _gpu_checkpoint_reconstruction(g, run_folder, test_object, test_noise, jhp; verbose = true)
+    function (iteration, geoms, α, β)
+        try
+            gpu_compute_fftPSFs!(g.pm, g.gim, geoms)   # the checkpoint geoms' kernels (the loaded ones are pre-update)
+            _gpu_reconstruction_plot(g, test_object, test_noise, α, β, jhp,
+                "checkpoint @ iteration $iteration: α = $α, β = $β", joinpath(run_folder, "reconstruction_checkpoint.png"))
+            verbose && @info "Saved checkpoint reconstruction" iteration
+        catch err
+            @warn "Checkpoint reconstruction failed at iteration $iteration -- training continues" exception = (err, catch_backtrace())
+        end
+        nothing
+    end
+end
+
 # The two human-readable extra test objects (MIT logo, Gaussian), spanning the random objects' T and
 # z extents -- as endtoend_opt.jl builds them. The MIT object needs objdata/MIT<objN>.csv (+
 # _zmap.csv); without them it's left out (with a warning) rather than failing the job.
@@ -161,7 +181,8 @@ function run_and_save_outer_optimization_gpu(g, geoms, α, β, jhp::JobHyperPara
     end
 
     out = train_outer_optimization_gpu(g.gim, geoms, α, β, g.pm, jhp, PSF_scale;
-        run_folder = run_folder, datetime = datetime, verbose = verbose)
+        run_folder = run_folder, datetime = datetime, verbose = verbose,
+        on_checkpoint = _gpu_checkpoint_reconstruction(g, run_folder, test_object, test_noise, jhp; verbose))
 
     _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_initial, test_object, test_noise, extra_draws, jhp; verbose)
     results_file = joinpath(run_folder, "results.jld2")
@@ -220,7 +241,8 @@ function resume_and_save_outer_optimization_gpu(g, source_folder, jhp::JobHyperP
 
     out = train_outer_optimization_gpu(g.gim, geoms, α, β, g.pm, jhp, PSF_scale;
         run_folder, datetime, verbose, start_iteration = last_iteration + 1, history = state.history,
-        geoms_init_flat, optimizer_state)
+        geoms_init_flat, optimizer_state,
+        on_checkpoint = _gpu_checkpoint_reconstruction(g, run_folder, test_object, test_noise, jhp; verbose))
 
     _gpu_save_final_artifacts(g, run_folder, out, geoms_init_flat, PSFs_initial, test_object, test_noise, extra_draws, jhp; verbose)
     results_file = joinpath(run_folder, "results.jld2")

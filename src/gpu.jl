@@ -399,9 +399,14 @@ end
 # history/plots cover the whole run), geoms_init_flat the original run's initial geoms (what
 # checkpoints record as geoms_init_flat), and optimizer_state the checkpoint's Adam state if it was
 # saved (otherwise Adam starts fresh). Checkpoints save the Adam state (optimizer_state.jld2).
+#
+# on_checkpoint: if given, called as on_checkpoint(iteration, geoms, α, β) right after every
+# checkpoint is saved (the checkpoint's state: the geoms/α/β after this iteration's update) -- e.g.
+# to plot a reconstruction (run_and_save_outer_optimization_gpu). It may overwrite the GPU's loaded
+# PSF kernels: every iteration recomputes them from the current geoms first.
 function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, psf, jhp::JobHyperParams, PSF_scale;
     run_folder = nothing, datetime = now(), verbose = true, start_iteration = 1, history = NamedTuple[],
-    geoms_init_flat = vec(geoms), optimizer_state = nothing)
+    geoms_init_flat = vec(geoms), optimizer_state = nothing, on_checkpoint = nothing)
     @unpack php, imghp, opthp, rechp = jhp
 
     model = (; geoms = copy(geoms), logα = [log(α)], logβ = [log(β)])
@@ -457,6 +462,7 @@ function train_outer_optimization_gpu(gim::GPUImager, geoms, α, β, psf, jhp::J
                                      model.geoms, exp(model.logα[1]), exp(model.logβ[1]), history, datetime;
                                      optimizer_state = tree)
             verbose && @info "Checkpointed at iteration $iteration" run_folder
+            on_checkpoint === nothing || on_checkpoint(iteration, model.geoms, exp(model.logα[1]), exp(model.logβ[1]))
         end
     end
 
