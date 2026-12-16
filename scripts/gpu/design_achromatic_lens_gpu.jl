@@ -25,6 +25,10 @@ const E = End2EndThermalImg
 #   E2E_DUAL_MAXEVAL / E2E_DUAL_FTOL_REL  MMA's dual-subproblem limits; unset = NLopt's defaults
 #                  (100000, 1e-14). Recorded in the design's settings only when set.
 #
+# Progress is saved as it goes: <run_folder>/checkpoint.jld2 holds the best feasible design so far and
+# the histories, rewritten every 50 evaluations or 30 minutes (E.load_achromatic_checkpoint reads it),
+# so a run stopped early (e.g. by the time limit) still leaves its design.
+#
 # Run via: sbatch --export=ALL,E2E_PARAMS=... cluster_scripts/run_design_achromatic_lens_gpu.sh
 
 global_logger(ConsoleLogger(stdout))

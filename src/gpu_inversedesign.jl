@@ -193,10 +193,19 @@ end
 # lines). dual_maxeval / dual_ftol_rel, if given, set MMA's dual-subproblem limits (NLopt defaults:
 # 100000 and 1e-14); they are left at the defaults unless set, and recorded in design_settings only
 # when set.
+#
+# Checkpoints: the results are only written when the optimization ends, so a run killed earlier (e.g.
+# by the cluster's time limit) would otherwise leave nothing. With checkpoint_every > 0, the best
+# feasible design evaluated so far (largest t with every constraint t - PSF_f(centre) <= ineq_tol,
+# which is the point MMA keeps) and the histories are written to <run_folder>/checkpoint.jld2 every
+# checkpoint_every evaluations or checkpoint_seconds, whichever comes first (only if there is a
+# feasible point). find_matching_design only looks at results.jld2, so a checkpoint is never reused
+# as a finished design by accident; load_achromatic_checkpoint reads one back.
 function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xtol_rel = 1e-8, maxeval = 2000, ineq_tol = 1e-8,
                                     iteration_print = 50, verbose = true, target_objective = 1.0, device = CuArray,
                                     optimizer = :gpu_mma, log_every = 0, mma_verbosity = 0,
-                                    dual_maxeval = nothing, dual_ftol_rel = nothing)
+                                    dual_maxeval = nothing, dual_ftol_rel = nothing,
+                                    checkpoint_every = 50, checkpoint_seconds = 1800)
     optimizer in (:gpu_mma, :nlopt) || throw(ArgumentError("optimizer must be :gpu_mma or :nlopt, got $(repr(optimizer))"))
     datetime = now()
     verbose && @info "Designing achromatic lens (GPU)" datetime=datetime
@@ -226,6 +235,30 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
     dual_evaluations_history = Int[]     # (:gpu_mma) dual-function evaluations of every dual solve
     last_return = Ref(time())            # when our last callback returned to MMA
     mma_seconds = Ref(0.0)               # time inside MMA since the last constraint evaluation
+    # best feasible point so far (for the checkpoints), and when the last checkpoint was written
+    best_t = Ref(-Inf); best_eval = Ref(0); best_geoms_flat = Ref{Vector{Float64}}(Float64[])
+    last_checkpoint_eval = Ref(0); last_checkpoint_time = Ref(time())
+    checkpoint_file = joinpath(run_folder, "checkpoint.jld2")
+    # settings as design_settings below records them (repeated so the checkpoint has them too)
+    checkpoint_settings = (; geoms_init_type, xtol_rel, maxeval, ineq_tol, target_objective,
+                             (optimizer === :gpu_mma ? (; optimizer = "gpu_mma") : (;))...,
+                             (dual_maxeval === nothing ? (;) : (; dual_maxeval))...,
+                             (dual_ftol_rel === nothing ? (;) : (; dual_ftol_rel))...)
+    function write_checkpoint(k)
+        isempty(best_geoms_flat[]) && return
+        # local: design_settings is also a variable of the enclosing function, which a closure would rebind
+        local geoms_best_flat, t_best, t_best_eval, evaluations, elapsed_seconds, design_settings
+        geoms_best_flat = best_geoms_flat[]; t_best = best_t[]; t_best_eval = best_eval[]; evaluations = k
+        elapsed_seconds = time() - t_start; design_settings = checkpoint_settings
+        tmp = checkpoint_file * ".tmp"          # write then rename, so a kill mid-write leaves the previous checkpoint
+        @save tmp geoms_best_flat t_best t_best_eval evaluations elapsed_seconds objective_history worst_center_history gpu_seconds_history mma_seconds_history dual_evaluations_history freqs center_zcoord datetime php imghp PSF_scale design_settings
+        mv(tmp, checkpoint_file; force = true)
+        last_checkpoint_eval[] = k; last_checkpoint_time[] = time()
+        if log_every > 0
+            println("checkpoint at eval ", k, ": best feasible t = ", t_best, " (eval ", t_best_eval, ") -> ", checkpoint_file)
+            flush(stdout)
+        end
+    end
     if log_every > 0
         println("progress columns: evaluation, t, worst-case centre value, GPU s (this evaluation), MMA s (since the previous evaluation)",
                 optimizer === :gpu_mma ? ", dual evaluations (this evaluation's dual solve)" : "", ", elapsed s")
@@ -242,8 +275,12 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
         end
         last_return[] = time()
     end
-    function record_constraints(t_val, vals, t_in)
+    # get_geoms() returns this evaluation's geoms as a host vector (only called for a new best point)
+    function record_constraints(t_val, vals, t_in, get_geoms)
         push!(worst_center_history, minimum(vals))
+        if all(t_val .- vals .<= ineq_tol) && t_val > best_t[]
+            best_t[] = t_val; best_eval[] = length(worst_center_history); best_geoms_flat[] = get_geoms()
+        end
         gpu_s = time() - t_in
         push!(gpu_seconds_history, gpu_s)
         push!(mma_seconds_history, mma_seconds[])
@@ -254,6 +291,10 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
                     optimizer === :gpu_mma && !isempty(dual_evaluations_history) && k > 1 ? "  dual evals = $(dual_evaluations_history[end])" : "",
                     "  elapsed s = ", round(time() - t_start, digits = 1))
             flush(stdout)
+        end
+        if checkpoint_every > 0 && (k - last_checkpoint_eval[] >= checkpoint_every ||
+                                    time() - last_checkpoint_time[] >= checkpoint_seconds)
+            write_checkpoint(k)
         end
         mma_seconds[] = 0.0
         last_return[] = time()
@@ -283,7 +324,7 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
                     grad[n+1, f] = 1
                 end
             end
-            record_constraints(x[end], vals, t_in)
+            record_constraints(x[end], vals, t_in, () -> x[1:n])
             nothing
         end
 
@@ -319,7 +360,7 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
             gpu_achromatic_centers_device!(centers, jac, pm, reshape(x[1:n], Nuc, Nuc))
             view(jac, n+1:n+1, :) .= 1
             vals .= t_val .- centers
-            record_constraints(t_val, centers, t_in)
+            record_constraints(t_val, centers, t_in, () -> Array(view(x, 1:n)))
             nothing
         end
         x = device([geoms_init_flat; t_init])
@@ -343,10 +384,7 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
     # the settings that determine the design (find_matching_design matches on them)
     # (the dual-subproblem limits only when set, so designs at NLopt's defaults keep the same settings;
     # optimizer only for the GPU MMA, so NLopt designs keep the settings they had before it existed)
-    design_settings = (; geoms_init_type, xtol_rel, maxeval, ineq_tol, target_objective,
-                         (optimizer === :gpu_mma ? (; optimizer = "gpu_mma") : (;))...,
-                         (dual_maxeval === nothing ? (;) : (; dual_maxeval))...,
-                         (dual_ftol_rel === nothing ? (;) : (; dual_ftol_rel))...)
+    design_settings = checkpoint_settings
     design_seconds = t
     objective_opt = t_opt
     results_file = joinpath(run_folder, "results.jld2")
@@ -358,4 +396,12 @@ function design_achromatic_lens_gpu(php, imghp; geoms_init_type = "uniform", xto
     verbose && @info "Saved results" file=results_file
     (; results_file, run_folder, objective_opt, geoms_opt_flat, return_value, objective_history, worst_center_final, PSF_scale, design_settings,
        gpu_seconds_history, mma_seconds_history, mma_seconds_final, dual_evaluations_history)
+end
+
+# Reads <run_folder>/checkpoint.jld2 written by design_achromatic_lens_gpu (see its comment) as a
+# NamedTuple: geoms_best_flat (the best feasible design so far), t_best, t_best_eval, evaluations,
+# elapsed_seconds, the histories, php, imghp, PSF_scale, design_settings, ...
+function load_achromatic_checkpoint(run_folder)
+    d = JLD2.load(joinpath(run_folder, "checkpoint.jld2"))
+    NamedTuple{Tuple(Symbol.(keys(d)))}(Tuple(values(d)))
 end
