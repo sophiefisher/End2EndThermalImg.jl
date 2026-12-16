@@ -9,14 +9,15 @@ const E = End2EndThermalImg
 # src/gpu_run.jl) in a single Julia process -- no Distributed workers. The starting point comes from
 # the baseline library (resolve_start_gpu, src/gpu_baselines.jl): PSF_scale from the setup's uniform
 # lens, the starting lens from opthp.geoms_init (or geoms_init_type), and α/β either literal or, for
-# :tuned, the starting lens's tuned values (tuned with the params file's `tunehp`, or
-# TuneHyperParams() defaults, if the library doesn't have them yet). Submit with
+# :tuned, the starting lens's tuned values, or for :tuned_monochromatic, the monochromatic lens's
+# (tuned with the params file's `tunehp`, or TuneHyperParams() defaults, if the library doesn't have
+# them yet). Submit with
 # cluster_scripts/run_endtoend_opt_gpu.sh, e.g.
 #   sbatch --export=ALL,E2E_PARAMS=scripts/params/production_1-2m.jl cluster_scripts/run_endtoend_opt_gpu.sh
 #
 # Env vars:
 #   E2E_PARAMS           parameter-set file (default scripts/params/production_10-30cm.jl)
-#   E2E_ALPHA_INIT / E2E_BETA_INIT   override α_init / β_init: a number, or "tuned"
+#   E2E_ALPHA_INIT / E2E_BETA_INIT   override α_init / β_init: a number, "tuned" or "tuned_monochromatic"
 #   E2E_EVALUATE         "0": skip the end-of-run evaluation against the baselines (evaluate_run_gpu,
 #                        with the params file's `evalhp`, or EvaluateHyperParams() defaults). It can be
 #                        run later on its own: cluster_scripts/run_evaluate_run_gpu.sh
@@ -41,7 +42,7 @@ if isempty(resume_from)
     params_file = abspath(get(ENV, "E2E_PARAMS", "scripts/params/production_10-30cm.jl"))
     isfile(params_file) || error("E2E_PARAMS does not exist: $params_file")
     println("params_file = ", params_file)
-    parse_αβ_init(s) = s == "tuned" ? :tuned : s == "auto" ? error("E2E_ALPHA_INIT/E2E_BETA_INIT = auto was removed -- use tuned or a number") : parse(Float64, s)
+    parse_αβ_init(s) = s == "tuned" ? :tuned : s == "tuned_monochromatic" ? :tuned_monochromatic : s == "auto" ? error("E2E_ALPHA_INIT/E2E_BETA_INIT = auto was removed -- use tuned or a number") : parse(Float64, s)
     αβ_init_override = (haskey(ENV, "E2E_ALPHA_INIT") ? parse_αβ_init(ENV["E2E_ALPHA_INIT"]) : nothing,
                         haskey(ENV, "E2E_BETA_INIT") ? parse_αβ_init(ENV["E2E_BETA_INIT"]) : nothing)
     include(params_file)
@@ -90,6 +91,7 @@ if isempty(resume_from)
     @time start = E.resolve_start_gpu(g, jhp, tunehp)
     println("setup      = ", start.setup.dir, "   PSF_scale = ", start.PSF_scale)
     println("start lens = ", start.lens.dir)
+    (start.αβ_lens === nothing || start.αβ_lens.dir == start.lens.dir) || println("α/β lens   = ", start.αβ_lens.dir)
     println("α = ", start.α, "  [", start.α_source, "]")
     println("β = ", start.β, "  [", start.β_source, "]")
     start.tuning === nothing || foreach(w -> println("WARNING (tuning): ", w), start.tuning.warnings)

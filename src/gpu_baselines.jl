@@ -569,31 +569,46 @@ end
     resolve_start_gpu(g, jhp, tunehp; device = g.gim.device, verbose = true)
 
 The end-to-end job's starting point, from the baseline library: the setup (its PSF_scale, from the
-uniform lens), the starting lens (opthp's spec; designed and added if missing), and α, β --
-literal values from rechp, or for :tuned, the starting lens's tuned values (tuned with tunehp and
-added if missing). Leaves g at the setup's PSF_scale with the starting lens's kernels loaded.
-Returns (; setup, lens, tuning, geoms, α, β, PSF_scale, α_source, β_source).
+uniform lens), the starting lens (opthp's spec; designed and added if missing), and α, β, each one
+of (rechp.α_init / β_init):
+  - a number: used as is;
+  - :tuned: the starting lens's tuned value;
+  - :tuned_monochromatic: the monochromatic lens's (MonochromaticLens()) tuned value, whatever the
+    starting lens -- e.g. a uniform starting lens with α/β at which a focusing lens reconstructs
+    well (at 1-2 m this kept the run out of a poor-reconstruction regime that the uniform lens's own
+    tuned α/β led to).
+Tunings (and the monochromatic lens) are taken from the library, or tuned with tunehp / designed and
+added if missing. α and β must not come from two different tunings. Leaves g at the setup's
+PSF_scale with the starting lens's kernels loaded.
+Returns (; setup, lens, tuning, αβ_lens, geoms, α, β, PSF_scale, α_source, β_source): tuning is
+the tuning α/β came from (nothing if both literal) and αβ_lens the lens it belongs to.
 """
 function resolve_start_gpu(g, jhp::JobHyperParams, tunehp::TuneHyperParams; device = g.gim.device, verbose = true)
     @unpack php, imghp, rechp, opthp = jhp
+    tuned_sources = (:tuned, :tuned_monochromatic)
     for (name, v) in ((:α_init, rechp.α_init), (:β_init, rechp.β_init))
         v === :auto && error("rechp.$name = :auto: the single-draw α/β pre-optimization was removed from the GPU path -- use :tuned (baseline library) or a number")
-        (v isa Symbol && v !== :tuned) && error("rechp.$name = :$v: expected a number or :tuned")
+        (v isa Symbol && !(v in tuned_sources)) && error("rechp.$name = :$v: expected a number, :tuned or :tuned_monochromatic")
     end
+    sources = unique(filter(v -> v isa Symbol, [rechp.α_init, rechp.β_init]))
+    length(sources) <= 1 || error("rechp.α_init = :$(rechp.α_init) and β_init = :$(rechp.β_init) would take α and β from two different tunings -- use the same one for both")
     setup = baseline_setup(g, php, imghp, rechp; verbose)
     spec = start_lens_spec(opthp)
     lens = spec isa AbstractLensSpec ? library_lens(setup, spec, g, php, imghp; device, verbose) :
            library_lens(setup, load_geoms(php, spec.path), g, php, imghp; kind = "loaded", source = abspath(spec.path), verbose)
-    tuned = rechp.α_init === :tuned || rechp.β_init === :tuned
-    tuning = tuned ? library_tuning(setup, lens, tunehp, g, jhp; verbose) : nothing
-    α = rechp.α_init === :tuned ? tuning.α : Float64(rechp.α_init)
-    β = rechp.β_init === :tuned ? tuning.β : Float64(rechp.β_init)
-    α_source = rechp.α_init === :tuned ? "tuned ($(tuning.dir))" : "literal (rechp.α_init)"
-    β_source = rechp.β_init === :tuned ? "tuned ($(tuning.dir))" : "literal (rechp.β_init)"
+    source = isempty(sources) ? nothing : only(sources)
+    αβ_lens = source === nothing ? nothing :
+              source === :tuned ? lens : library_lens(setup, MonochromaticLens(), g, php, imghp; device, verbose)
+    tuning = αβ_lens === nothing ? nothing : library_tuning(setup, αβ_lens, tunehp, g, jhp; verbose)
+    describe(v) = v === :tuned ? "tuned, starting lens ($(tuning.dir))" :
+                  v === :tuned_monochromatic ? "tuned, monochromatic lens ($(tuning.dir))" : "literal (rechp)"
+    α = rechp.α_init isa Symbol ? tuning.α : Float64(rechp.α_init)
+    β = rechp.β_init isa Symbol ? tuning.β : Float64(rechp.β_init)
+    α_source, β_source = describe(rechp.α_init), describe(rechp.β_init)
     gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
     gpu_compute_fftPSFs!(g.pm, g.gim, lens.geoms)
     verbose && @info "End-to-end starting point" lens = lens.dir α α_source β β_source PSF_scale = setup.PSF_scale
-    (; setup, lens, tuning, geoms = lens.geoms, α, β, PSF_scale = setup.PSF_scale, α_source, β_source)
+    (; setup, lens, tuning, αβ_lens, geoms = lens.geoms, α, β, PSF_scale = setup.PSF_scale, α_source, β_source)
 end
 
 # Copies the library entries a run used into run_folder/baselines_used/ (everything except the

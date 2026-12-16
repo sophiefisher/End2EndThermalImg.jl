@@ -163,8 +163,14 @@ function run_and_save_outer_optimization_gpu(g, geoms, α, β, jhp::JobHyperPara
     tunehp === nothing || open(io -> (println(io); write_param_lines(io, :tunehp, tunehp)), joinpath(run_folder, "params.txt"), "a")
     _write_backend_note(run_folder)
     if start !== nothing
-        save_baselines_used(run_folder, start.setup, start.lens, start.tuning; role = "start",
-            notes = "starting α = $(start.α) [$(start.α_source)]\nstarting β = $(start.β) [$(start.β_source)]")
+        notes = "starting α = $(start.α) [$(start.α_source)]\nstarting β = $(start.β) [$(start.β_source)]"
+        αβ_lens = get(start, :αβ_lens, nothing)
+        if αβ_lens === nothing || αβ_lens.dir == start.lens.dir
+            save_baselines_used(run_folder, start.setup, start.lens, start.tuning; role = "start", notes)
+        else   # α/β tuned on another lens (:tuned_monochromatic): record both lenses, the tuning under its own lens
+            save_baselines_used(run_folder, start.setup, start.lens; role = "start", notes)
+            save_baselines_used(run_folder, start.setup, αβ_lens, start.tuning; role = "start α/β (tuning of this lens)", notes)
+        end
     end
 
     (test_object, test_noise), extra_draws = _draw_test_objects(php, imghp, extra_test_objects)

@@ -44,13 +44,18 @@
 #     plots (41 x 65 panels) take ~6-7 min each.
 #   - Starting lens: UniformLens(). (MonochromaticLens() would start from the monochromatic lens
 #     focused at the centre depth, 20 cm -- designed into the library on first use.)
-#   - α_init/β_init = :tuned. Before the baseline library these were 1e-7/1e-12 placeholders carried
-#     over from the 1-2 m set. Note: the old single-draw gradient pre-optimization found L almost
-#     flat in α/β at the uniform lens here (job 6410282: L = 0.18628 for every evaluation), so the
-#     uniform lens's tuning may report "L nearly flat" -- α/β barely matter until the lens focuses.
+#   - α_init/β_init = :tuned_monochromatic: the monochromatic lens's tuned α/β from the baseline
+#     library, with the uniform starting lens. At 1-2 m this did clearly best of the three 3000-
+#     iteration production runs (optdata/opt_2026-12-11T17:58:36.994 and ..T17:50:19.800, mean L over
+#     the last 100 iterations 0.037-0.040), while starting from the uniform lens's own tuned α/β
+#     (..T17:58:38.551) got stuck reconstructing poorly (0.052). Here the two tunings differ by ~2
+#     decades (tune_K6_seed1_9ed369ca: monochromatic α 5.0e-4, β 1.4e-5; uniform α 0.051, β 2.9e-4).
+#     Before the baseline library these were 1e-7/1e-12 placeholders carried over from the 1-2 m set.
+#   - No separate α/β learning rate (learning_rate_αβ unset = learning_rate): at 1-2 m a 10x rate
+#     for log α / log β ended slightly lower but noticeably noisier.
 
-α_init_default = :tuned
-β_init_default = :tuned
+α_init_default = :tuned_monochromatic
+β_init_default = :tuned_monochromatic
 _αβ_override = @isdefined(αβ_init_override) ? αβ_init_override : (nothing, nothing)
 
 php = PhysicsHyperParams(
@@ -88,20 +93,16 @@ imghp = ImagingHyperParams(
 
 opthp = OptimizeHyperParams(
     geoms_init = UniformLens(),   # starting lens (a lens spec, see src/prepare.jl)
-    maxeval = 1000,        # outer (geoms, α, β) iterations. An earlier calibration (job
-                            # 6237610) estimated ~290s/iteration, but the actual production run
-                            # at that estimate (job 6238983, :auto-resolved α/β stuck near
-                            # 1e-7/1e-7, xtol_rel=0) measured ~1800s/iteration and TIMEOUT'd at
-                            # iteration 150/1000 on xeon-p8's 100h limit. Both root causes are
-                            # fixed now (xtol_rel=1e-5 below; α/β fixed directly instead of
-                            # :auto), but per-outer-iteration cost under the current settings
-                            # hasn't been directly recalibrated, so there's no verified guarantee
-                            # 1000 iterations fits in 100h. Left at 1000 anyway, since a TIMEOUT is
-                            # not a failure here -- scripts/checkpoint_report.jl regenerates the
-                            # usual final-state report from whichever checkpoint was last saved
-                            # (save_every below).
+    maxeval = 3000,        # outer (geoms, α, β) iterations, run as two GPU jobs of 1500: at
+                            # ~105-125 s/iteration (job 6409917, header) 3000 would take ~90-105 h,
+                            # at the 100 h limit. Job 1: E2E_MAXEVAL=1500; job 2: E2E_RESUME_FROM=
+                            # <job 1's run folder> (Adam state restored) up to this maxeval. At 1-2 m
+                            # 2000 iterations weren't enough and 3000 still improved slowly
+                            # (best run's mean L 0.0380 at iterations 1900-2000, 0.0368 at the end).
+                            # (Earlier CPU history: job 6238983 TIMEOUT'd at iteration 150/1000 at
+                            # ~1800 s/iteration, with :auto α/β and xtol_rel = 0, both since fixed.)
     learning_rate = 1e-3,
-    save_every = 25        # checkpoint interval -- 40 checkpoints over the run
+    save_every = 25        # checkpoint interval (iterations), each also writing reconstruction_checkpoint.png
 )
 
 rechp = ReconstructionHyperParams(

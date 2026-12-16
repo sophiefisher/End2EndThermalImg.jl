@@ -369,7 +369,9 @@ struct ReconstructionHyperParams{FloatType <: AbstractFloat}
     α_init::Union{FloatType, Symbol} # initial regularization weights for the outer optimization
     β_init::Union{FloatType, Symbol} # (eventually optimized jointly with geoms). Either a literal
                                       # value, or :tuned (GPU path: the starting lens's tuned value
-                                      # from the baseline library, src/gpu_baselines.jl), or :auto
+                                      # from the baseline library, src/gpu_baselines.jl), or
+                                      # :tuned_monochromatic (GPU path: the monochromatic lens's tuned
+                                      # value, whatever the starting lens; see resolve_start_gpu), or :auto
                                       # (CPU path only: resolve_initial_α_β, src/tune_regularization.jl).
     maxeval::Int # NLopt stopping criteria used by reconstruct_Tmap_and_zmap[_distributed]
     xtol_rel::FloatType

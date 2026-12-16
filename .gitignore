@@ -3,3 +3,6 @@
 .DS_Store
 # baseline library (src/gpu_baselines.jl), one per clone
 /baselines/
+
+# tuning re-checks (scripts/gpu/recheck_tuning_gpu.jl), one per clone
+/tuning_rechecks/
