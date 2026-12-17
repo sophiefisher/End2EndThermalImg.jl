@@ -7,8 +7,11 @@ const E = End2EndThermalImg
 # Determinism check of the GPU PSF model at production size: repeats the achromatic model's
 # per-frequency centre values + gradients (gpu_achromatic_centers) for a uniform and a random lens
 # several times in one process, and compares every repeat with the first and with central finite
-# differences. Run in several fresh processes with different settings (threads, memory pool) by
-# cluster_scripts/run_check_gpu_determinism.sh to see which setting makes the results reproducible.
+# differences. On a healthy GPU every repeat is bitwise identical and the FD checks pass; repeats
+# that differ (e.g. NaN/Inf/1e306 values) point to faulty hardware -- as on node d-14-2-1's GPU 0
+# (node check job 6493119), which caused the garbage achromatic gradients first blamed on the code.
+# Run on each GPU of a suspect node with cluster_scripts/run_check_gpu_node.sh, or in fresh processes
+# with different settings (threads, memory pool) with cluster_scripts/run_check_gpu_determinism.sh.
 #
 # Env vars:
 #   E2E_PARAMS   parameter-set file (default scripts/params/production_1-2m.jl); its php/imghp as is

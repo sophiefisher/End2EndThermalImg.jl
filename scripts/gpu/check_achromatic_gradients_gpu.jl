@@ -7,7 +7,9 @@ const E = End2EndThermalImg
 # Checks the achromatic design's per-frequency centre values and gradients (gpu_achromatic_centers:
 # forward + gpu_Δgeoms_per_freq) on the GPU against the CPU (device = Array), for the production
 # parameter set's physics at one or more lens sizes, at the uniform lens and a random lens; then a
-# few finite-difference directional derivatives on the GPU. Prints a summary per size.
+# few finite-difference directional derivatives on the GPU. Prints a summary per size. GPU values that
+# disagree wildly with the CPU (~1e20 and up, NaN) have so far meant a faulty GPU (node d-14-2-1's
+# GPU 0), not the code -- test the node with cluster_scripts/run_check_gpu_node.sh.
 #
 # Env vars:
 #   E2E_PARAMS   parameter-set file (default scripts/params/production_1-2m.jl); its php/imghp,

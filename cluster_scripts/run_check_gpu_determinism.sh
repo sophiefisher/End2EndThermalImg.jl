@@ -1,8 +1,9 @@
 #!/bin/bash
 
 # GPU determinism check (scripts/gpu/check_gpu_determinism.jl) in three fresh processes: the usual
-# 20 threads, 1 thread, and CUDA's memory pool off -- to see which setting makes the production-size
-# GPU gradients reproducible. e.g.
+# 20 threads, 1 thread, and CUDA's memory pool off -- to rule out a software setting when results
+# don't reproduce. (The irreproducible gradients this was written for came from a faulty GPU, node
+# d-14-2-1's GPU 0, not from any setting; cluster_scripts/run_check_gpu_node.sh tests a node.) e.g.
 #   sbatch cluster_scripts/run_check_gpu_determinism.sh
 
 #SBATCH --job-name=check_gpu_determinism
