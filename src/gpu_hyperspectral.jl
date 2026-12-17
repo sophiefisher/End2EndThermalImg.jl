@@ -384,7 +384,7 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
     nα = spec.optimize_α ? 1 : 0
     x_init = spec.optimize_α ? [geoms_init_flat; log(spec.α)] : copy(geoms_init_flat)
     α_of(x) = spec.optimize_α ? exp(x[end]) : spec.α
-    geoms_of(x) = reshape(view(x, 1:Nuc^2), Nuc, Nuc)
+    geoms_of(x) = reshape(x[1:Nuc^2], Nuc, Nuc)   # a copy: a lazy view can't be copied to the GPU
 
     loss_history, α_history, eval_seconds_history = Float64[], Float64[], Float64[]
     cg_iterations_history, cg_residual_history = Vector{Int}[], Vector{Float64}[]
