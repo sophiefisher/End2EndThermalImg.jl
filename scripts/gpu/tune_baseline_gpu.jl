@@ -14,8 +14,9 @@ const E = End2EndThermalImg
 #   E2E_PARAMS          parameter-set file (default scripts/params/production_10-30cm.jl). Its
 #                       `tunehp` is used if it defines one, else TuneHyperParams() defaults.
 #   E2E_LENS            lenses to tune, separated by "+" (sbatch --export splits on commas):
-#                       uniform, monochromatic (default "uniform+monochromatic")
-#   E2E_FORCE_REDESIGN  "1": design the monochromatic lens anew (a new library entry) even if one exists
+#                       uniform, monochromatic, achromatic (default "uniform+monochromatic")
+#   E2E_FORCE_REDESIGN  "1": design the monochromatic / achromatic lens anew (a new library entry)
+#                       even if one exists
 #   E2E_ZCHUNK          PSF depths per batched n2f FFT (default 9)
 
 global_logger(ConsoleLogger(stdout))
@@ -33,7 +34,8 @@ lens_names = split(get(ENV, "E2E_LENS", "uniform+monochromatic"), '+'; keepempty
 specs = map(lens_names) do name
     name == "uniform" ? UniformLens() :
     name == "monochromatic" ? MonochromaticLens() :
-    error("E2E_LENS: unknown lens \"$name\" (expected uniform or monochromatic)")
+    name == "achromatic" ? AchromaticLens() :
+    error("E2E_LENS: unknown lens \"$name\" (expected uniform, monochromatic or achromatic)")
 end
 force_redesign = get(ENV, "E2E_FORCE_REDESIGN", "0") == "1"
 zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9"))
