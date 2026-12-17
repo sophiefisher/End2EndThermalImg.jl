@@ -363,13 +363,14 @@ end
 # Truth vs reconstruction of one object, every channel: two rows of n_channels panels
 # (rows: truth, reconstruction; one colour scale for all). label names the object, e.g. "training object 1".
 # The error (the loss's ‖u - Û‖ / ‖u‖, as a percent) is in the title for all channels together and
-# above each column for that channel alone.
+# below each column for that channel alone (as in hyperspectral_digits_figure).
 function _plot_hs_reconstruction(U1, Û1, ch; label = "training object 1", savefile)
     nC = size(U1, 3)
     nF = length(ch.freqs)
     relerr(u, û) = norm(u .- û) / norm(u)
     pct(e) = "$(round(100e, digits = 1))%"
     fig, axes = subplots(2, nC; figsize = (1.6 * nC + 1, 3.8), squeeze = false)
+    fig.subplots_adjust(hspace = 0.15)
     vmax = max(maximum(U1), maximum(Û1))
     for c in 1:nC
         iF, iZ = mod1(c, nF), cld(c, nF)
@@ -378,12 +379,12 @@ function _plot_hs_reconstruction(U1, Û1, ch; label = "training object 1", savef
             ax.imshow(A[:, :, c]; vmin = 0, vmax, cmap = "inferno")
             ax.tick_params(left = false, bottom = false, labelleft = false, labelbottom = false)
         end
-        axes[0, c - 1].set_title("$(round(ch.λ_μm[iF], digits = 2)) μm\n$(round(ch.z_μm[iZ] / 1e4, sigdigits = 3)) cm\n" *
-                                 "error $(pct(relerr(U1[:, :, c], Û1[:, :, c])))"; fontsize = 7)
+        axes[0, c - 1].set_title("$(round(ch.λ_μm[iF], digits = 2)) μm\n$(round(ch.z_μm[iZ] / 1e4, sigdigits = 3)) cm"; fontsize = 7)
+        axes[1, c - 1].set_xlabel(pct(relerr(U1[:, :, c], Û1[:, :, c])); fontsize = 8)
     end
     axes[0, 0].set_ylabel("truth"); axes[1, 0].set_ylabel("reconstruction")
     fig.suptitle("$label: error $(pct(relerr(U1, Û1))) (all channels)\n" *
-                 "error = ‖u − û‖ / ‖u‖; per channel above each column (the overall error is about their RMS)"; fontsize = 8, y = 1.04)
+                 "error = ‖u − û‖ / ‖u‖; per channel below each column (the overall error is about their RMS)"; fontsize = 8, y = 1.04)
     fig.savefig(savefile; dpi = 150, bbox_inches = "tight")
     plotclose()
 end
