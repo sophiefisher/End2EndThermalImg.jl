@@ -6,3 +6,4 @@
 
 # tuning re-checks (scripts/gpu/recheck_tuning_gpu.jl), one per clone
 /tuning_rechecks/
+/determinism_diagnostics/
