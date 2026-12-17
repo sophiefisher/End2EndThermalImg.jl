@@ -21,8 +21,7 @@ function gpu_monochromatic_lens_model(php::PhysicsHyperParams, imghp::ImagingHyp
     center_freq_idx = cld(length(freqs), 2)
     center_freq = freqs[center_freq_idx]
     surrogate = load_surrogate_model_at_freq(php, center_freq_idx)
-    plans_n2f, _ = get_fft_plans(php, imghp)
-    n2f_kernel = get_n2f_kernel(center_freq, plans_n2f[1], php, imghp)
+    n2f_kernel = only(gpu_n2f_kernels([center_freq], php, imghp))
     pm = gpu_psf_model([surrogate], [n2f_kernel], [center_freq], php, imghp, 1.0;
                        device, zchunk = 1, zcoords = [center_zcoord])
     (; pm, center_freq, center_zcoord)
@@ -137,8 +136,7 @@ function gpu_achromatic_lens_model(php::PhysicsHyperParams, imghp::ImagingHyperP
     center_zcoord = PSF_zcoords[cld(length(PSF_zcoords), 2)]
     freqs = get_freq_chebpoints(php)
     surrogates = load_surrogate_models(php)
-    plans_n2f, _ = get_fft_plans(php, imghp)
-    n2f_kernels = get_n2f_kernels(freqs, plans_n2f, php, imghp)
+    n2f_kernels = gpu_n2f_kernels(freqs, php, imghp)
     pm = gpu_psf_model(surrogates, n2f_kernels, freqs, php, imghp, 1.0; device, zchunk = 1, zcoords = [center_zcoord])
     (; pm, freqs, center_zcoord)
 end

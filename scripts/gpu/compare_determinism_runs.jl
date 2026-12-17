@@ -39,7 +39,10 @@ for r in recs[2:end]
             fmt(reldiff(r["psf_sample"], ref["psf_sample"])))
     println("3 noisy images: max rel. diff = ", fmt(maximum(reldiff(a, b) for (a, b) in zip(r["noisy"], ref["noisy"]))))
     for pre in ("", "syn_")
-        pre == "syn_" && println("6 GPU-only (seeded random PSFs; fftK identical: ", r["syn_fftK_checksum"] == ref["syn_fftK_checksum"], ")")
+        pre == "syn_" && println("6 GPU-only (seeded random PSFs", haskey(ref, "syn_scale") ? " at scale $(ref["syn_scale"])" : "",
+                                 "; scale identical: ", get(r, "syn_scale", NaN) == get(ref, "syn_scale", NaN),
+                                 ", fftK identical: ", r["syn_fftK_checksum"] == ref["syn_fftK_checksum"],
+                                 haskey(ref, "syn_noisy_checksum") ? ", noisy image identical: $(r["syn_noisy_checksum"] == ref["syn_noisy_checksum"])" : "", ")")
         for ip in eachindex(ref["points"])
             k = "$(pre)objgrad_$ip"; haskey(r, k) || continue
             a, b = r[k], ref[k]

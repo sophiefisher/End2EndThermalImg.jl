@@ -15,10 +15,12 @@ const E = End2EndThermalImg
 # results; cluster_scripts/run_diagnose_tuning_determinism_gpu.sh runs it in several fresh processes
 # on one GPU, then scripts/gpu/compare_determinism_runs.jl reports the first stage at which they
 # differ:
-#   1  n2f kernels (CPU, FFTW plans made with FFTW.MEASURE, which times candidate algorithms and so
-#      may pick a different one in each process) -- per-frequency checksums + a strided sample
-#   1b in-process: a few kernels recomputed with a fresh MEASURE plan after FFTW.forget_wisdom(), and
-#      with an ESTIMATE plan (no timing), vs the setup's kernels
+#   1  n2f kernels (CPU) -- per-frequency checksums + a strided sample. Job 6523912 found the
+#      variation started here: the kernels were then made with FFTW.MEASURE plans (timed, all FFTW
+#      threads) and differed by ~1e-15 between processes. gpu_setup now uses gpu_n2f_kernels
+#      (single-threaded FFTW.ESTIMATE, wisdom forgotten), which should be bitwise identical.
+#   1b in-process: a few kernels recomputed with gpu_n2f_kernels (should be bitwise identical to the
+#      setup's), then with a fresh MEASURE plan after FFTW.forget_wisdom() and with ESTIMATE plans
 #   2  the lens's PSFs on the GPU (per-pair checksums + sample); repeated in-process
 #   3  the tuning draws' noisy images (full)
 #   4  reconstruction objective + gradient at the starting object, each point, draw 1 (full);
@@ -26,8 +28,10 @@ const E = End2EndThermalImg
 #   5  reconstructions (as score_αβ) at each point, every draw: per-draw L, the full objective
 #      history (the first evaluation at which two runs differ) and the result (full); the first
 #      point/draw repeated in-process
-#   6  GPU-only: identical seeded random PSFs loaded as the kernels, then stage 4 and one
-#      reconstruction -- differences here are the GPU arithmetic itself
+#   6  GPU-only: seeded random PSFs at a fixed scale (mean(P1) rounded to 2 significant digits, so
+#      the same in every process) loaded as the kernels, the tuning draws imaged through them, then
+#      stage 4 and one reconstruction on those images -- every input is identical across processes,
+#      so differences here are the GPU arithmetic itself
 #
 # Env vars:
 #   E2E_PARAMS    parameter-set file (default scripts/params/production_10-30cm.jl)
@@ -92,6 +96,11 @@ freqs = E.get_freq_chebpoints(php)
 n2f_size = E.get_n2f_size(php, imghp)
 fs = unique([1, cld(nF, 2), nF])
 replans = Dict{String, Vector{Float64}}()
+Kdet = E.gpu_n2f_kernels(freqs[fs], php, imghp)
+replans["gpu_n2f_kernels (setup's method)"] = [reldiff(Kdet[i], K1[iF]) for (i, iF) in enumerate(fs)]
+rec["replan_det_identical"] = all(Kdet[i] == K1[iF] for (i, iF) in enumerate(fs))
+stamp("1b kernels recomputed with gpu_n2f_kernels: bitwise identical to the setup's = $(rec["replan_det_identical"])")
+Kdet = nothing
 for (name, mk) in (
         "MEASURE, wisdom forgotten" => () -> (FFTW.forget_wisdom(); plan_fft(zeros(ComplexF64, n2f_size, n2f_size); flags = FFTW.MEASURE)),
         "ESTIMATE" => () -> plan_fft(zeros(ComplexF64, n2f_size, n2f_size); flags = FFTW.ESTIMATE),
@@ -127,22 +136,22 @@ rec["noisy"] = noisy
 stamp("3 noisy images: $(length(noisy))")
 
 # --- 4 / 5: objective + gradient at the start, reconstructions ---
-function objgrad(α, β)
+function objgrad(α, β, y)
     x0 = E.flatten_object(E.initialize_object(imghp, rechp))
-    E.gpu_objective_and_gradient(g.gim, x0, device(noisy[1]), α, β, rechp.T_background, rechp.z_middle)
+    E.gpu_objective_and_gradient(g.gim, x0, device(y), α, β, rechp.T_background, rechp.z_middle)
 end
-function stage45!(rec, prefix)
+function stage45!(rec, prefix, y)
     for (ip, (α, β)) in enumerate(points)
-        v, gr = objgrad(α, β)
+        v, gr = objgrad(α, β, y)
         rec["$(prefix)objgrad_$ip"] = (; v, gr)
         if repeat_inprocess && prefix == ""
-            v2, gr2 = objgrad(α, β)
+            v2, gr2 = objgrad(α, β, y)
             rec["objgrad_repeat_$ip"] = (; same = v2 == v && gr2 == gr, dv = abs(v2 - v) / abs(v), dg = reldiff(gr2, gr))
             stamp("4 point $ip objective/gradient, in-process repeat: $(rec["objgrad_repeat_$ip"])")
         end
     end
 end
-stage45!(rec, "")
+stage45!(rec, "", noisy[1])
 stamp("4 objective/gradient at the starting object done")
 for (ip, (α, β)) in enumerate(points)
     s = E.score_αβ(g.gim, draws, noisy, α, β, jhp)
@@ -161,16 +170,20 @@ for (ip, (α, β)) in enumerate(points)
     save()
 end
 
-# --- 6: GPU-only, identical seeded random PSFs ---
+# --- 6: GPU-only, identical seeded random PSFs and the images they make ---
 gim = g.gim
-Psyn = rand(Xoshiro(7), size(P1)...) .* (mean(P1) * 2)
+syn_scale = round(mean(P1), sigdigits = 2)   # realistic magnitude, identical in every process
+rec["syn_scale"] = syn_scale
+Psyn = rand(Xoshiro(7), size(P1)...) .* (2 * syn_scale)
 copyto!(gim.padbuf, ComplexF64.(Psyn))
 gim.plan_batch_fwd * gim.padbuf
 copyto!(gim.fftK, gim.padbuf)
 rec["syn_fftK_checksum"] = checksum(gim.fftK)
-stage45!(rec, "syn_")
+noisy_syn = [E.gpu_make_noisy_image(gim, o, n, imghp.noise_type) for (o, n) in draws[1:1]]
+rec["syn_noisy_checksum"] = checksum(noisy_syn[1])
+stage45!(rec, "syn_", noisy_syn[1])
 α1, β1 = points[1]
-r = E.gpu_reconstruct_Tmap_and_zmap(gim, noisy[1], α1, β1, jhp; objective_scale = :auto)
+r = E.gpu_reconstruct_Tmap_and_zmap(gim, noisy_syn[1], α1, β1, jhp; objective_scale = :auto)
 rec["syn_recon"] = (; history = r.objective_history, Tmap = r.object_opt.Tmap, zmap = r.object_opt.zmap)
 stamp("6 GPU-only (seeded random PSFs): objective/gradient + 1 reconstruction ($(length(r.objective_history)) evaluations)")
 save()

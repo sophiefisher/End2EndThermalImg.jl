@@ -10,9 +10,17 @@ const E = End2EndThermalImg
 # Re-scores a finished baseline-library tuning on this GPU, to check it independently: every (α, β)
 # point the tuning evaluated (its sweep and Nelder-Mead rows, from result.jld2) is reconstructed again
 # on the same seeded tuning draws, with the same reconstruction settings, and each per-draw L is
-# compared with the saved one. On a healthy GPU the reconstructions are reproducible, so they should
-# agree to rounding; a tuning computed on a faulty GPU (e.g. node d-14-2-1's GPU 0, which gives
-# intermittent garbage values) would show mismatches. The library itself is never modified: the
+# compared with the saved one. Two verdicts:
+#   strict     every per-draw L within E2E_RTOL (1e-6). Expected for a tuning made with gpu_n2f_kernels
+#              (deterministic n2f kernels) re-checked on the same node type.
+#   practical  the chosen point's mean L within E2E_PRACTICAL_RTOL (2%) of its saved value and, with
+#              E2E_POINTS=all, within 2% of the best re-scored point. Tunings made before gpu_n2f_kernels (the
+#              kernels then differed by ~1e-15 between processes) fail the strict check by ~0.1-1% per
+#              draw near the tuned point, because weakly regularized reconstructions amplify any
+#              rounding-level difference (diagnose_tuning_determinism.jl, job 6523912); that is the
+#              tuning's noise level, and such a tuning still passes this check.
+# A tuning computed on a faulty GPU (e.g. node d-14-2-1's GPU 0, which gives intermittent garbage
+# values) fails both. The library itself is never modified: the
 # comparison goes to tuning_rechecks/<setup>_<lens>_<datetime>.csv. Submit with
 # cluster_scripts/run_recheck_tuning_gpu.sh, e.g.
 #   sbatch --export=ALL,E2E_PARAMS=scripts/params/production_10-30cm.jl,E2E_LENS=monochromatic cluster_scripts/run_recheck_tuning_gpu.sh
@@ -22,7 +30,8 @@ const E = End2EndThermalImg
 #                selects the tuning folder
 #   E2E_LENS     uniform or monochromatic (the lens whose tuning to re-check; default monochromatic)
 #   E2E_POINTS   "all" (default: every evaluated point) or "chosen" (only the tuned α/β)
-#   E2E_RTOL     relative tolerance on each per-draw L (default 1e-6)
+#   E2E_RTOL     strict check: relative tolerance on each per-draw L (default 1e-6)
+#   E2E_PRACTICAL_RTOL  practical check: relative tolerance on the chosen point's mean L (default 0.02)
 #   E2E_ZCHUNK   PSF depths per batched n2f FFT (default 9)
 #   E2E_DEVICE   "cpu": run the GPU code on the CPU (device = Array), for testing on a small problem
 
@@ -41,6 +50,7 @@ spec = lens_name == "uniform" ? UniformLens() : lens_name == "monochromatic" ? M
 points = get(ENV, "E2E_POINTS", "all")
 points in ("all", "chosen") || error("E2E_POINTS must be all or chosen")
 rtol = parse(Float64, get(ENV, "E2E_RTOL", "1e-6"))
+practical_rtol = parse(Float64, get(ENV, "E2E_PRACTICAL_RTOL", "0.02"))
 zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9"))
 device = get(ENV, "E2E_DEVICE", "gpu") == "cpu" ? Array : CuArray
 
@@ -88,6 +98,19 @@ println("\n=== Summary ===")
 println("points re-scored = ", length(out), "   mismatches (rel. diff > ", rtol, ") = ", nbad,
         "   largest rel. diff = ", maximum(r -> r.max_rel_diff, out))
 isempty(chosen) || println("chosen point: saved mean L = ", chosen[1].saved_mean_L, "   now = ", chosen[1].new_mean_L, chosen[1].ok ? "   OK" : "   MISMATCH")
-println(nbad == 0 ? "VERDICT: tuning reproduced -- consistent with a healthy GPU" :
-        "VERDICT: tuning NOT reproduced at $nbad points -- treat it as suspect and re-tune")
+# practical check: the chosen point's mean L within practical_rtol of its saved value, and (all
+# points) within practical_rtol of the best re-scored point -- near the optimum, Nelder-Mead's points
+# differ by less than the tuning's noise, so which one is exactly best can change
+chosen_rel = isempty(chosen) ? NaN : abs(chosen[1].new_mean_L - chosen[1].saved_mean_L) / abs(chosen[1].saved_mean_L)
+best_now = points == "all" ? out[argmin([r.new_mean_L for r in out])] : nothing
+gap_to_best = (best_now === nothing || isempty(chosen)) ? missing : (chosen[1].new_mean_L - best_now.new_mean_L) / best_now.new_mean_L
+practical_ok = !isempty(chosen) && chosen_rel <= practical_rtol && (gap_to_best === missing || gap_to_best <= practical_rtol)
+println("practical check: chosen point's mean L rel. diff = ", chosen_rel, " (tolerance ", practical_rtol, ")",
+        gap_to_best === missing ? "" :
+        "   chosen point vs the best re-scored point: $(gap_to_best) above it" *
+        (best_now.chosen ? " (it is the best)" : " (best now: α = $(best_now.α), β = $(best_now.β), mean L = $(best_now.new_mean_L))"))
+println(nbad == 0 ? "VERDICT: tuning reproduced exactly (strict) -- consistent with a healthy GPU" :
+        practical_ok ? "VERDICT: not reproduced exactly at $nbad points, but within the tuning's noise level (practical check passed) -- " *
+                       "expected for a tuning made before the deterministic n2f kernels or on another node type; the tuned α/β stands" :
+        "VERDICT: tuning NOT reproduced (strict and practical checks failed) -- treat it as suspect and re-tune")
 println("csv = ", csv)

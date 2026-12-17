@@ -64,7 +64,41 @@ mutable struct GPUPSFModel{TR2, TC2, TC3, TC4, TR1, P1, P2}
     plan_inv::P2
 end
 
-# n2f_kernels: from get_n2f_kernels (CPU), uploaded once. surrogates: load_surrogate_models(php).
+"""
+    gpu_n2f_kernels(freqs, php, imghp) -> Vector{Matrix{ComplexF64}}
+
+The n2f kernels for the GPU path (the same values as get_n2f_kernels, CPU), computed so that they
+are bitwise identical in every process, whatever the thread count: each kernel is one FFT with a
+single-threaded FFTW.ESTIMATE plan, after FFTW.forget_wisdom(). get_fft_plans' FFTW.MEASURE plans
+time candidate algorithms in each process and run on all FFTW threads, so their kernels differed
+by ~1e-15 from process to process, and weakly regularized reconstructions amplified that into the
+tuning's run-to-run variation (~0.5% in L near the tuned point; diagnose_tuning_determinism.jl,
+job 6523912). Frequencies still run in parallel on the Julia threads, each on its own copy of the
+same plan. Reproducible across processes on the same CPU model with the same FFTW build (the
+algorithm FFTW.ESTIMATE picks can depend on the CPU's SIMD instructions). One-time setup cost only:
+iterations use the kernels on the GPU (cuFFT). Restores FFTW's thread count; forgetting the wisdom
+only makes later FFTW.MEASURE plans in this process re-time.
+"""
+function gpu_n2f_kernels(freqs, php::PhysicsHyperParams, imghp::ImagingHyperParams)
+    n2f_size = get_n2f_size(php, imghp)
+    nplans = clamp(Threads.nthreads(), 1, length(freqs))
+    nthreads_fftw = FFTW.get_num_threads()
+    FFTW.forget_wisdom()          # no timed (MEASURE) choices from earlier in this process
+    FFTW.set_num_threads(1)
+    plans = try
+        # made serially (FFTW planning isn't thread-safe), executed in parallel below
+        [plan_fft(zeros(ComplexF64, n2f_size, n2f_size); flags = FFTW.ESTIMATE) for _ in 1:nplans]
+    finally
+        FFTW.set_num_threads(nthreads_fftw)
+    end
+    n2f_kernels = Vector{Matrix{ComplexF64}}(undef, length(freqs))
+    foreach_chunk(length(freqs), nplans) do iF, c
+        n2f_kernels[iF] = get_n2f_kernel(freqs[iF], plans[c], php, imghp)
+    end
+    n2f_kernels
+end
+
+# n2f_kernels: from gpu_n2f_kernels (CPU, reproducible), uploaded once. surrogates: load_surrogate_models(php).
 # zchunk: how many PSF depths go through one batched Nn2f x Nn2f FFT. The work buffer is
 # Nn2f^2 * zchunk complex values (~0.1 GB per depth at production size), so this bounds GPU memory
 # independently of PSF_zlen; results don't depend on it. A final partial chunk just leaves its
