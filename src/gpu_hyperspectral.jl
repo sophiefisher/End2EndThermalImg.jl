@@ -389,6 +389,94 @@ function _plot_hs_reconstruction(U1, Û1, ch; label = "training object 1", savef
 end
 
 """
+    hyperspectral_reconstruct(model, geoms, u, α; ξ = nothing, noise_scale = 0.0, cg_reltol, cg_maxiter)
+
+The Tikhonov reconstruction Û = (AᵀA + αI)⁻¹ Aᵀ y of the channel object u (objN x objN x n_channels,
+on the model's device) from its image y = A u (+ noise_scale · mean(A u) · ξ, as in training) through
+the lens geoms. Leaves the model's kernels at geoms.
+"""
+function hyperspectral_reconstruct(model, geoms, u, α; ξ = nothing, noise_scale = 0.0, cg_reltol, cg_maxiter)
+    gpu_compute_fftPSFs!(model.pm, model.gim, geoms)
+    ops = hyperspectral_ops(model.gim)
+    y = ops.fwd(u)
+    (ξ !== nothing && noise_scale != 0) && (y = y .+ (noise_scale * sum(y) / length(y)) .* ξ)
+    Û, _, _ = hyperspectral_cg(x -> ops.adj(ops.fwd(x)) .+ α .* x, ops.adj(y); reltol = cg_reltol, maxiter = cg_maxiter)
+    Û
+end
+
+"""
+    hyperspectral_digit_objects(objN, n_channels; supersample = 4)
+
+The numbers 1, 2, ..., n_channels, one per channel: an objN x objN x n_channels array, 1 on the
+number's strokes and 0 elsewhere (anti-aliased edges in between), drawn with matplotlib in bold
+DejaVu Sans at the same size in every channel. Row 1 is the top of the number (as imshow shows it).
+"""
+function hyperspectral_digit_objects(objN, n_channels; supersample = 4)
+    n = objN * supersample
+    fontsize = n_channels >= 10 ? 44 : 58   # points on a 1-inch (72-point) canvas: the widest number fills about 85% of the width
+    U = zeros(objN, objN, n_channels)
+    for c in 1:n_channels
+        fig = figure(figsize = (1, 1), dpi = n)
+        fig.patch.set_facecolor("black")
+        fig.text(0.5, 0.5, string(c); color = "white", fontsize, fontweight = "bold", family = "DejaVu Sans",
+                 ha = "center", va = "center")
+        fig.canvas.draw()
+        rgba = pyconvert(Array{UInt8, 3}, numpy[].asarray(fig.canvas.buffer_rgba()))   # (rows, cols, 4)
+        plotclose()
+        size(rgba, 1) == n && size(rgba, 2) == n || error("digit canvas is $(size(rgba)), expected $n x $n")
+        hi = Float64.(rgba[:, :, 1]) ./ 255
+        U[:, :, c] = [sum(@view hi[(i - 1) * supersample + 1:i * supersample, (j - 1) * supersample + 1:j * supersample]) / supersample^2
+                      for i in 1:objN, j in 1:objN]
+    end
+    U
+end
+
+"""
+    hyperspectral_digits_figure(model, geoms, α; noise_scale = 0.0, seed = 1, cg_reltol, cg_maxiter, label = "", savefile)
+
+A readable picture of what the lens geoms (any lens: hyperspectral, a baseline, an end-to-end design)
+does with this channel reconstruction: the numbers 1..n_channels, one per channel
+(hyperspectral_digit_objects), imaged with noise (noise_scale, seeded) and reconstructed at α.
+Two rows (truth, reconstruction), numbers dark on white; the error ‖u − û‖ / ‖u‖ per channel under
+each column and overall in the title. Returns (; U, Û, error, channel_errors).
+"""
+function hyperspectral_digits_figure(model, geoms, α; noise_scale = 0.0, seed = 1, cg_reltol, cg_maxiter, label = "", savefile)
+    ch = model.ch
+    nC = length(ch.freqs) * length(ch.zcoords)
+    nF = length(ch.freqs)
+    U = hyperspectral_digit_objects(model.gim.objN, nC)
+    to_device(A) = copyto!(similar(model.gim.padbuf, Float64, size(A)), A)
+    ξ = randn(Xoshiro(seed), model.gim.imgN, model.gim.imgN)
+    Û = Array(hyperspectral_reconstruct(model, geoms, to_device(U), α; ξ = to_device(ξ), noise_scale, cg_reltol, cg_maxiter))
+    relerr(u, û) = norm(u .- û) / norm(u)
+    pct(e) = "$(round(100e, digits = 1))%"
+    channel_errors = [relerr(U[:, :, c], Û[:, :, c]) for c in 1:nC]
+    err = relerr(U, Û)
+    fig, axes = subplots(2, nC; figsize = (1.15 * nC + 0.6, 2.8), squeeze = false)
+    fig.subplots_adjust(hspace = 0.15)
+    for c in 1:nC
+        iF, iZ = mod1(c, nF), cld(c, nF)
+        for (row, A) in enumerate((U, Û))
+            ax = axes[row - 1, c - 1]
+            ax.imshow(A[:, :, c]; vmin = 0, vmax = 1, cmap = "gray_r")
+            ax.tick_params(left = false, bottom = false, labelleft = false, labelbottom = false)
+            for s in ("top", "bottom", "left", "right"); ax.spines[s].set_color("tab:orange"); end
+        end
+        axes[0, c - 1].set_title("$(round(ch.λ_μm[iF], digits = 2)) μm\n$(round(ch.z_μm[iZ] / 1e4, sigdigits = 3)) cm"; fontsize = 7)
+        axes[1, c - 1].set_xlabel(pct(channel_errors[c]); fontsize = 8)
+    end
+    axes[0, 0].set_ylabel("truth"); axes[1, 0].set_ylabel("recon.")
+    noise_text = noise_scale == 0 ? "no noise" : "$(round(100noise_scale, sigdigits = 3))% noise"
+    fig.suptitle("$(isempty(label) ? "" : label * ": ")numbers 1–$nC, one per channel, $noise_text, α = $(round(α, sigdigits = 4)); " *
+                 "error $(pct(err)) (all channels), per channel below each column\n" *
+                 "not like the training objects (numbers on a 0 background), so these errors are not comparable to the test loss";
+                 fontsize = 8, y = 1.06)
+    fig.savefig(savefile; dpi = 150, bbox_inches = "tight")
+    plotclose()
+    (; U, Û, error = err, channel_errors)
+end
+
+"""
     design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_scale; device = CuArray, ntest = 16, ...)
 
 Designs the hyperspectral lens `spec` from the uniform lens (LD_MMA, E2E_Julia's loss on noisy
@@ -523,17 +611,15 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
                 savefile = joinpath(run_folder, "PSFs_$(tag)_$(suffix).png"))
         end
         # training object 1 and test object 1, each reconstructed from its noisy image
-        gpu_compute_fftPSFs!(model.pm, model.gim, geoms)
-        ops = hyperspectral_ops(model.gim)
         for (set, label, Us, ξs) in (("train", "training object 1", U_device, ξ_device),
                                      ("test", "test object 1 (not used in training)", Ut_device, ξt_device))
             u = Us[:, :, :, 1]
-            y = ops.fwd(u)
-            spec.noise_scale != 0 && (y = y .+ (spec.noise_scale * sum(y) / length(y)) .* ξs[:, :, 1])
-            Û, _, _ = hyperspectral_cg(x -> ops.adj(ops.fwd(x)) .+ α .* x, ops.adj(y); reltol = spec.cg_reltol, maxiter = spec.cg_maxiter)
+            Û = hyperspectral_reconstruct(model, geoms, u, α; ξ = ξs[:, :, 1], noise..., cg...)
             _plot_hs_reconstruction(Array(u), Array(Û), ch; label = "$label, $tag lens",
                 savefile = joinpath(run_folder, "reconstruction_$(tag)_$(set).png"))
         end
+        hyperspectral_digits_figure(model, geoms, α; noise..., seed = spec.seed + 2000, cg...,
+            label = "$tag lens", savefile = joinpath(run_folder, "digits_$(tag).png"))
     end
     verbose && @info "Saved results" results_file
     (; results_file, run_folder, loss_opt, α_opt, geoms_opt_flat, return_value, loss_history, α_history,
