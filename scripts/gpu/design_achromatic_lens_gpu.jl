@@ -14,7 +14,8 @@ const E = End2EndThermalImg
 # Env vars:
 #   E2E_PARAMS     parameter-set file (default scripts/params/production_10-30cm.jl)
 #   E2E_FORCE_NEW  "1": design a new lens even if a matching one already exists in inversedesign/
-#   E2E_MAXEVAL / E2E_XTOL_REL / E2E_INEQ_TOL   design settings (default AchromaticLens(): 2000, 1e-8, 1e-8)
+#   E2E_MAXEVAL / E2E_XTOL_REL / E2E_INEQ_TOL / E2E_DUAL_FTOL_REL   design settings (default
+#                  AchromaticLens(): 2000, 1e-8, 1e-8, 1e-8)
 #   E2E_ZCHUNK     PSF depths per batched n2f FFT for the mosaics (default 9)
 #   E2E_OPTIMIZER  "gpu_mma" (default): MMA ported from NLopt with its per-variable work on the GPU
 #                  (mma_minimize!, src/mma.jl); "nlopt": NLopt's LD_MMA (dual subproblem on the CPU)
@@ -22,8 +23,8 @@ const E = End2EndThermalImg
 #                  gpu_mma the dual evaluations) every this many constraint evaluations (default 1; 0 = off)
 #   E2E_MMA_VERBOSITY  MMA's own inner-iteration / dual printouts (NLopt's "verbosity" parameter, or
 #                  the same messages from the GPU MMA) (default 1; 0 = off)
-#   E2E_DUAL_MAXEVAL / E2E_DUAL_FTOL_REL  MMA's dual-subproblem limits; unset = NLopt's defaults
-#                  (100000, 1e-14). Recorded in the design's settings only when set.
+#   E2E_DUAL_MAXEVAL  MMA's dual-subproblem evaluation cap; unset = NLopt's default (100000).
+#                  Recorded in the design's settings only when set.
 #
 # Progress is saved as it goes: <run_folder>/checkpoint.jld2 holds the best feasible design so far and
 # the histories, rewritten every 50 evaluations or 30 minutes (E.load_achromatic_checkpoint reads it),
@@ -58,14 +59,14 @@ optimizer in (:gpu_mma, :nlopt) || error("E2E_OPTIMIZER must be gpu_mma or nlopt
 log_every = parse(Int, get(ENV, "E2E_LOG_EVERY", "1"))
 mma_verbosity = parse(Int, get(ENV, "E2E_MMA_VERBOSITY", "1"))
 dual_maxeval = haskey(ENV, "E2E_DUAL_MAXEVAL") ? parse(Int, ENV["E2E_DUAL_MAXEVAL"]) : nothing
-dual_ftol_rel = haskey(ENV, "E2E_DUAL_FTOL_REL") ? parse(Float64, ENV["E2E_DUAL_FTOL_REL"]) : nothing
+dual_ftol_rel = parse(Float64, get(ENV, "E2E_DUAL_FTOL_REL", string(d.dual_ftol_rel)))
 settings = (; geoms_init_type = "uniform", xtol_rel, maxeval, ineq_tol, target_objective = 1.0,
               (optimizer === :gpu_mma ? (; optimizer = "gpu_mma") : (;))...,
               (dual_maxeval === nothing ? (;) : (; dual_maxeval))...,
-              (dual_ftol_rel === nothing ? (;) : (; dual_ftol_rel))...)
+              dual_ftol_rel)
 println("settings = ", settings)
 println("optimizer = ", optimizer, "   log_every = ", log_every, "   mma_verbosity = ", mma_verbosity,
-        "   dual limits: ", dual_maxeval === nothing && dual_ftol_rel === nothing ? "NLopt's defaults" : "set (see settings)")
+        "   dual_maxeval: ", dual_maxeval === nothing ? "NLopt's default" : dual_maxeval)
 flush(stdout)
 
 match = E.find_matching_design("achromatic", php, imghp; design_settings = settings)

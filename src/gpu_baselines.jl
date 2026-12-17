@@ -62,7 +62,7 @@ end
 function lens_spec_text(s::AchromaticLens, php, imghp)
     zcoords = get_PSF_zcoords(imghp)
     zc = zcoords[cld(length(zcoords), 2)] * php.wavcen
-    "spec = AchromaticLens()\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\nineq_tol = $(s.ineq_tol)\n" *
+    "spec = AchromaticLens()\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\nineq_tol = $(s.ineq_tol)\ndual_ftol_rel = $(s.dual_ftol_rel)\n" *
     "design_start = uniform\ntarget_objective = 1.0\n" *
     "objective = max over geoms of min over all $(php.freq_order + 1) Chebyshev frequencies of the raw centre PSF pixel\n" *
     "wavelengths_μm = $(php.λlb_μm)-$(php.λub_μm)\nfocus_depth_μm = $zc (centre PSF depth)\n"
@@ -89,11 +89,12 @@ end
 function lens_geoms(s::AchromaticLens, php, imghp; device = CuArray, force_redesign = false, verbose = true)
     # optimizer = "gpu_mma": design_achromatic_lens_gpu's default optimizer (src/mma.jl), recorded in its settings
     settings = (; geoms_init_type = "uniform", xtol_rel = s.xtol_rel, maxeval = s.maxeval, ineq_tol = s.ineq_tol, target_objective = 1.0,
-                  optimizer = "gpu_mma")
+                  optimizer = "gpu_mma", dual_ftol_rel = s.dual_ftol_rel)
     match = force_redesign ? nothing : find_matching_design("achromatic", php, imghp; design_settings = settings)
     if match === nothing
-        verbose && @info "No matching achromatic design in inversedesign/; designing one" s.maxeval s.xtol_rel s.ineq_tol
-        out = design_achromatic_lens_gpu(php, imghp; xtol_rel = s.xtol_rel, maxeval = s.maxeval, ineq_tol = s.ineq_tol, device, verbose)
+        verbose && @info "No matching achromatic design in inversedesign/; designing one" s.maxeval s.xtol_rel s.ineq_tol s.dual_ftol_rel
+        out = design_achromatic_lens_gpu(php, imghp; xtol_rel = s.xtol_rel, maxeval = s.maxeval, ineq_tol = s.ineq_tol,
+                                         dual_ftol_rel = s.dual_ftol_rel, device, verbose)
         match = out.run_folder
     else
         verbose && @info "Using achromatic design from inversedesign/" match
