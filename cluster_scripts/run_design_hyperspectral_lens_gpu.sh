@@ -4,7 +4,7 @@
 #   α sweep at the uniform lens, all channel configurations:
 #     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_10-30cm.jl,E2E_HS_MODE=sweep cluster_scripts/run_design_hyperspectral_lens_gpu.sh
 #   one design (then added to the baseline library):
-#     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_10-30cm.jl,E2E_HS_CHANNELS=4x4,E2E_HS_ALPHA_REL=0.03 cluster_scripts/run_design_hyperspectral_lens_gpu.sh
+#     sbatch --export=ALL,E2E_PARAMS=scripts/params/production_10-30cm.jl,E2E_HS_CHANNELS=4x4 cluster_scripts/run_design_hyperspectral_lens_gpu.sh
 
 #SBATCH --job-name=design_hyperspectral_lens_gpu
 #SBATCH --output=logs/log-%j-%x.out

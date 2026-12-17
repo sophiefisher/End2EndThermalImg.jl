@@ -86,9 +86,10 @@ lens_kind(::HyperspectralLens) = "hyperspectral"
 
 function lens_spec_text(s::HyperspectralLens, php, imghp)
     ch = hyperspectral_channels(php, imghp, s.n_freqs, s.n_depths)
-    "spec = HyperspectralLens()\nn_freqs = $(s.n_freqs)\nn_depths = $(s.n_depths)\nα = $(s.α)\nntrain = $(s.ntrain)\n" *
+    "spec = HyperspectralLens()\nn_freqs = $(s.n_freqs)\nn_depths = $(s.n_depths)\nα = $(s.α)\n" *
+    "optimize_α = $(s.optimize_α)\nα_decades = $(s.α_decades)\nnoise_scale = $(s.noise_scale)\nntrain = $(s.ntrain)\n" *
     "seed = $(s.seed)\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\ncg_reltol = $(s.cg_reltol)\ncg_maxiter = $(s.cg_maxiter)\n" *
-    "design_start = uniform\ntraining_objects = uniform [0, 1]\n" *
+    "design_start = uniform\ntraining_objects = uniform [0, 1]\ntraining_noise = RelativeNoise, one fixed draw per object\n" *
     "channel_wavelengths_μm = $(join(ch.λ_μm, ", "))\nchannel_depths_μm = $(join(ch.z_μm, ", "))\n"
 end
 

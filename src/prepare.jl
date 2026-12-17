@@ -345,15 +345,21 @@ end
 """
 Hyperspectral lens (baseline): designed end to end, from a uniform lens, to reconstruct
 n_freqs x n_depths independent (frequency, depth) channels with E2E_Julia's Tikhonov/CG
-reconstruction at a fixed α (design_hyperspectral_lens_gpu, src/gpu_hyperspectral.jl). Channel
-frequencies: the surrogate nodes nearest to an even spacing in wavelength (ends included); depths:
-evenly spaced across the PSF depth range (ends included). Training objects: ntrain cubes of uniform
-[0, 1] intensities drawn with `seed`. Every field is part of the lens's identity (library entry).
+reconstruction (design_hyperspectral_lens_gpu, src/gpu_hyperspectral.jl). Channel frequencies: the
+surrogate nodes nearest to an even spacing in wavelength (ends included); depths: evenly spaced
+across the PSF depth range (ends included). Training objects: ntrain cubes of uniform [0, 1]
+intensities drawn with `seed`, each imaged with one fixed draw of RelativeNoise(noise_scale) noise
+(drawn after the objects from the same seeded stream), as in our end-to-end training. With
+optimize_α the Tikhonov weight is optimized with the pillar widths (in log α, within
+α · 10^±α_decades); without it, α is fixed. Every field is part of the lens's identity (library entry).
 """
 @with_kw struct HyperspectralLens <: AbstractLensSpec
     n_freqs::Int = 4
     n_depths::Int = 4
-    α::Float64                    # fixed Tikhonov weight (no default: chosen per setup, e.g. by an α sweep at the uniform lens)
+    α::Float64                    # starting Tikhonov weight (fixed one if !optimize_α); no default: per setup, e.g. hyperspectral_noise_α
+    optimize_α::Bool = true
+    α_decades::Float64 = 4.0      # with optimize_α: α stays within α · 10^±α_decades
+    noise_scale::Float64 = 0.01   # RelativeNoise scale of the training images (0: noise-free, as in E2E_Julia)
     ntrain::Int = 4
     seed::Int = 1
     maxeval::Int = 1000

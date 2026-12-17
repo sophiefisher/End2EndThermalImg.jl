@@ -4,12 +4,18 @@
 #
 # Kept from E2E_Julia (the reconstruction and the loss -- unchanged algorithm):
 #   - object: a cube U[x, y, c] of non-negative intensities, channel c a discrete (frequency, depth);
-#     image = Σ_c PSF_c ⊛ U_c (incoherent point sources), no noise
-#   - reconstruction: Tikhonov, Û = (AᵀA + αI)⁻¹ AᵀA U, solved by conjugate gradients, α fixed
+#     image = Σ_c PSF_c ⊛ U_c (incoherent point sources)
+#   - reconstruction: Tikhonov, Û = (AᵀA + αI)⁻¹ Aᵀ y, solved by conjugate gradients
 #   - loss: mean over the training objects of ‖U - Û‖ / ‖U‖
-#   - gradient: the adjoint of their G2Û! rrule (Û2G! / y∂GᵀGx) -- with R = U - Û and
-#     Λ = (AᵀA + αI)⁻¹ ∂ℓ/∂Û,  ∂ℓ = ⟨Λ, ∂(AᵀA) R⟩ = ⟨∂A Λ, A R⟩ + ⟨A Λ, ∂A R⟩
+#   - gradient: the adjoint of their G2Û! rrule (Û2G! / y∂GᵀGx), extended to noise and α
+#     (hyperspectral_loss_and_ΔPSF)
 #   - optimizer: NLopt LD_MMA over the pillar widths, within their bounds
+#
+# Added to match our end-to-end training (their code: noise-free images, α fixed by hand):
+#   - noise: the training image is y = A U + RelativeNoise(noise_scale) noise, one fixed draw per
+#     training object (fixed so the objective stays deterministic for MMA)
+#   - α: optimized with the pillar widths (in log α, like our α/β), starting from
+#     hyperspectral_noise_α. Noise-free, the loss only falls as α -> 0, so this needs the noise.
 #
 # Replaced by this package's code (so the PSFs and images are exactly ours):
 #   - PSFs: a GPUPSFModel (src/gpu_psf.jl) for the channel (frequency, depth) pairs -- our spherical
@@ -91,7 +97,21 @@ objN x objN x n_channels x ntrain cube of independent uniform [0, 1] intensities
 these too, then blurs and thresholds them to binary blobs; here they stay uniform, like our
 UniformlyRandomObject training objects).
 """
-hyperspectral_training_objects(objN, n_channels, ntrain; seed) = rand(Xoshiro(seed), objN, objN, n_channels, ntrain)
+hyperspectral_training_objects(objN, n_channels, ntrain; seed) = hyperspectral_training_set(objN, 0, n_channels, ntrain; seed).U
+
+"""
+    hyperspectral_training_set(objN, imgN, n_channels, ntrain; seed)
+
+(; U, ξ): the training objects (as hyperspectral_training_objects) and, drawn after them from the
+same Xoshiro(seed) stream, one standard-normal imgN x imgN noise draw per object (fixed for the whole
+design, so the objective is deterministic for MMA). U does not depend on imgN.
+"""
+function hyperspectral_training_set(objN, imgN, n_channels, ntrain; seed)
+    rng = Xoshiro(seed)
+    U = rand(rng, objN, objN, n_channels, ntrain)
+    ξ = randn(rng, imgN, imgN, ntrain)
+    (; U, ξ)
+end
 
 # ---------------------------------------------------------------------------------------------
 # reconstruction, loss and its gradient w.r.t. the PSFs -- written against an `ops` NamedTuple so
@@ -129,21 +149,35 @@ function hyperspectral_cg(applyM, b; reltol, maxiter)
 end
 
 """
-    hyperspectral_loss_and_ΔPSF(ops, U, α; gradient = true, cg_reltol, cg_maxiter)
+    hyperspectral_loss_and_ΔPSF(ops, U, α; ξ = nothing, noise_scale = 0.0, gradient = true, cg_reltol, cg_maxiter)
 
 E2E_Julia's loss (mean relative reconstruction error over the training objects U[:, :, :, i]) and,
-with gradient = true, ∂loss/∂PSF. Returns (; loss, ΔPSF, cg_iterations, cg_residual) -- the CG
-counts/residuals of every solve (2 per object with the gradient: reconstruction, adjoint).
+with gradient = true, ∂loss/∂PSF and ∂loss/∂α. With noise draws ξ[:, :, i] (image-sized), object i
+is reconstructed from the noisy image y = A u + noise_scale · mean(A u) · ξ_i (RelativeNoise, as in
+our end-to-end training); ξ = nothing is the noise-free original. Returns
+(; loss, ΔPSF, dloss_dα, cg_iterations, cg_residual) -- the CG counts/residuals of every solve
+(2 per object with the gradient: reconstruction, adjoint).
+
+Gradient: with M = AᵀA + αI, Û = M⁻¹ Aᵀ y, R = u - Û and Λ = M⁻¹ ∂ℓ/∂Û,
+  ∂ℓ = ⟨∂A Λ, y - A Û⟩ + ⟨A Λ, ∂A R⟩ + c ⟨1, ∂A u⟩ - ∂α ⟨Λ, Û⟩,   c = noise_scale ⟨ξ_i, A Λ⟩ / N_pixels
+(the c term: the noise scale's dependence on mean(A u), cf. _noise_adjoint). Noise-free, y - A Û = A R
+and this is E2E_Julia's ⟨∂A Λ, A R⟩ + ⟨A Λ, ∂A R⟩.
 """
-function hyperspectral_loss_and_ΔPSF(ops, U, α; gradient = true, cg_reltol, cg_maxiter)
+function hyperspectral_loss_and_ΔPSF(ops, U, α; ξ = nothing, noise_scale = 0.0, gradient = true, cg_reltol, cg_maxiter)
     ntrain = size(U, 4)
+    noisy = ξ !== nothing && noise_scale != 0
     applyM(x) = ops.adj(ops.fwd(x)) .+ α .* x
     ΔPSF = gradient ? ops.new_ΔPSF() : nothing
-    loss = 0.0
+    loss, dloss_dα = 0.0, 0.0
     cg_iterations, cg_residual = Int[], Float64[]
     for i in 1:ntrain
         u = U[:, :, :, i]
-        Û, it, res = hyperspectral_cg(applyM, ops.adj(ops.fwd(u)); reltol = cg_reltol, maxiter = cg_maxiter)
+        y = ops.fwd(u)
+        if noisy
+            ξi = ξ[:, :, i]
+            y = y .+ (noise_scale * sum(y) / length(y)) .* ξi
+        end
+        Û, it, res = hyperspectral_cg(applyM, ops.adj(y); reltol = cg_reltol, maxiter = cg_maxiter)
         push!(cg_iterations, it); push!(cg_residual, res)
         R = u .- Û
         nR, nU = sqrt(dot(R, R)), sqrt(dot(u, u))
@@ -152,10 +186,16 @@ function hyperspectral_loss_and_ΔPSF(ops, U, α; gradient = true, cg_reltol, cg
         # ∂ℓ/∂Û = -R / (‖R‖ ‖U‖ ntrain)
         Λ, it, res = hyperspectral_cg(applyM, R .* (-1 / (nR * nU * ntrain)); reltol = cg_reltol, maxiter = cg_maxiter)
         push!(cg_iterations, it); push!(cg_residual, res)
-        ops.psf_cot!(ΔPSF, ops.fwd(R), Λ)
-        ops.psf_cot!(ΔPSF, ops.fwd(Λ), R)
+        AΛ = ops.fwd(Λ)
+        ops.psf_cot!(ΔPSF, y .- ops.fwd(Û), Λ)
+        ops.psf_cot!(ΔPSF, AΛ, R)
+        if noisy
+            c = noise_scale * dot(ξi, AΛ) / length(AΛ)
+            ops.psf_cot!(ΔPSF, fill!(similar(AΛ), c), u)
+        end
+        dloss_dα -= dot(Λ, Û)
     end
-    (; loss, ΔPSF, cg_iterations, cg_residual)
+    (; loss, ΔPSF, dloss_dα, cg_iterations, cg_residual)
 end
 
 # ∂⟨a, image⟩/∂PSF_k = Re ifft(fft(crop'(a)) ⊙ conj(fft(pad X_k))) for image = gpu_forward_op(gim, X)
@@ -184,16 +224,34 @@ function hyperspectral_ops(gim::GPUImager)
 end
 
 """
-    hyperspectral_loss_and_gradient(model, geoms, U_device, α; gradient = true, cg_reltol, cg_maxiter)
+    hyperspectral_loss_and_gradient(model, geoms, U_device, α; ξ = nothing, noise_scale = 0.0, gradient = true, cg_reltol, cg_maxiter)
 
-Loss at geoms (host matrix) for the training cube U_device (on the model's device) and, with
-gradient = true, ∂loss/∂geoms (host matrix). Returns (; loss, ∇geoms, cg_iterations, cg_residual).
+Loss at geoms (host matrix) for the training cube U_device and noise draws ξ (both on the model's
+device; see hyperspectral_loss_and_ΔPSF) and, with gradient = true, ∂loss/∂geoms (host matrix) and
+∂loss/∂α. Returns (; loss, ∇geoms, dloss_dα, cg_iterations, cg_residual).
 """
-function hyperspectral_loss_and_gradient(model, geoms, U_device, α; gradient = true, cg_reltol, cg_maxiter)
+function hyperspectral_loss_and_gradient(model, geoms, U_device, α; ξ = nothing, noise_scale = 0.0, gradient = true, cg_reltol, cg_maxiter)
     gpu_compute_fftPSFs!(model.pm, model.gim, geoms)
-    out = hyperspectral_loss_and_ΔPSF(hyperspectral_ops(model.gim), U_device, α; gradient, cg_reltol, cg_maxiter)
+    out = hyperspectral_loss_and_ΔPSF(hyperspectral_ops(model.gim), U_device, α; ξ, noise_scale, gradient, cg_reltol, cg_maxiter)
     ∇geoms = gradient ? gpu_Δgeoms_from_ΔPSF(model.pm, out.ΔPSF) : nothing
-    (; out.loss, ∇geoms, out.cg_iterations, out.cg_residual)
+    (; out.loss, ∇geoms, out.dloss_dα, out.cg_iterations, out.cg_residual)
+end
+
+"""
+    hyperspectral_noise_α(model, geoms, U_device, noise_scale)
+
+The Tikhonov weight that is optimal (MAP / linear MMSE) for white noise of standard deviation σ on
+objects with per-pixel second moment s²: α = σ² / s², with σ = noise_scale · mean image (RelativeNoise)
+and s² = mean(U²) (1/3 for uniform [0, 1]: the reconstruction shrinks towards 0, so the second
+moment, not the variance). Lens-independent apart from the mean image, so the uniform lens gives a
+good starting α for a design. Leaves the model's kernels at geoms.
+"""
+function hyperspectral_noise_α(model, geoms, U_device, noise_scale)
+    gpu_compute_fftPSFs!(model.pm, model.gim, geoms)
+    ops = hyperspectral_ops(model.gim)
+    ntrain = size(U_device, 4)
+    mean_image = sum(begin y = ops.fwd(U_device[:, :, :, i]); sum(y) / length(y) end for i in 1:ntrain) / ntrain
+    (noise_scale * mean_image)^2 / (sum(abs2, U_device) / length(U_device))
 end
 
 """
@@ -218,17 +276,17 @@ function hyperspectral_mean_diag(model, geoms)
 end
 
 """
-    hyperspectral_α_sweep(model, geoms, U_device, αs; cg_reltol, cg_maxiter)
+    hyperspectral_α_sweep(model, geoms, U_device, αs; ξ = nothing, noise_scale = 0.0, cg_reltol, cg_maxiter)
 
-Loss at fixed geoms for each α (no gradient) -- for choosing a design's fixed α at the starting lens.
-Returns (; α = αs, loss, cg_iterations_max).
+Loss at fixed geoms for each α (no gradient), noise-free or with the noise draws ξ -- to see how α
+matters at the starting lens. Returns (; α = αs, loss, cg_iterations_max).
 """
-function hyperspectral_α_sweep(model, geoms, U_device, αs; cg_reltol, cg_maxiter, verbose = true)
+function hyperspectral_α_sweep(model, geoms, U_device, αs; ξ = nothing, noise_scale = 0.0, cg_reltol, cg_maxiter, verbose = true)
     gpu_compute_fftPSFs!(model.pm, model.gim, geoms)
     ops = hyperspectral_ops(model.gim)
     losses, itmax = Float64[], Int[]
     for α in αs
-        out = hyperspectral_loss_and_ΔPSF(ops, U_device, α; gradient = false, cg_reltol, cg_maxiter)
+        out = hyperspectral_loss_and_ΔPSF(ops, U_device, α; ξ, noise_scale, gradient = false, cg_reltol, cg_maxiter)
         push!(losses, out.loss); push!(itmax, maximum(out.cg_iterations))
         verbose && println("α = $α   loss = $(out.loss)   CG iterations (max over objects) = $(itmax[end])")
     end
@@ -240,8 +298,9 @@ end
 
 # Settings that determine a design (matched as a whole by find_matching_hyperspectral_design).
 function hyperspectral_design_settings(s::HyperspectralLens, ch, PSF_scale)
-    (; s.n_freqs, s.n_depths, s.α, s.ntrain, s.seed, s.maxeval, s.xtol_rel, s.cg_reltol, s.cg_maxiter,
-       design_start = "uniform", training_objects = "uniform [0, 1]", PSF_scale,
+    (; s.n_freqs, s.n_depths, s.α, s.optimize_α, s.α_decades, s.noise_scale, s.ntrain, s.seed, s.maxeval, s.xtol_rel,
+       s.cg_reltol, s.cg_maxiter, design_start = "uniform", training_objects = "uniform [0, 1]",
+       training_noise = "RelativeNoise, one fixed draw per object", PSF_scale,
        λ_μm = collect(ch.λ_μm), z_μm = collect(ch.z_μm))
 end
 
@@ -290,15 +349,18 @@ function _plot_hs_reconstruction(U1, Û1, ch, loss1; savefile)
 end
 
 """
-    design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_scale; device = CuArray, ...)
+    design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_scale; device = CuArray, ntest = 16, ...)
 
-Designs the hyperspectral lens `spec` from the uniform lens (LD_MMA, E2E_Julia's loss) and saves
-inversedesign/hyperspectral_lens_<datetime>/: results.jld2 (geoms_opt_flat, histories, channels,
-design_settings), checkpoint.jld2 (best geoms so far, rewritten every checkpoint_every evaluations
-or checkpoint_seconds), geoms.png, loss_history.png, channel PSF mosaics (initial, final) and a
-training-object reconstruction (initial, final).
+Designs the hyperspectral lens `spec` from the uniform lens (LD_MMA, E2E_Julia's loss on noisy
+training images; with spec.optimize_α, over [pillar widths; log α]) and saves
+inversedesign/hyperspectral_lens_<datetime>/: results.jld2 (geoms_opt_flat, α_opt, histories,
+channels, design_settings, train/test losses), checkpoint.jld2 (best point so far, rewritten every
+checkpoint_every evaluations or checkpoint_seconds), geoms.png, loss_history.png,
+alpha_history.png, channel PSF mosaics (initial, final) and a training-object reconstruction
+(initial, final). The test loss (initial and final lens, each at its α) is on ntest fresh objects
+and noise draws (seed spec.seed + 1000) -- a check that the design did not fit its fixed noise draws.
 """
-function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_scale; device = CuArray, verbose = true,
+function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_scale; device = CuArray, verbose = true, ntest = 16,
                                        log_every = 10, checkpoint_every = 50, checkpoint_seconds = 1800.0, zchunk = spec.n_depths)
     datetime = now()
     root = ensure_inversedesign_folder()
@@ -310,22 +372,31 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
     verbose && @info "Designing hyperspectral lens (GPU)" run_folder spec λ_μm = ch.λ_μm z_μm = ch.z_μm PSF_scale
     Nuc = php.num_unit_cells
     nC = length(ch.freqs) * length(ch.zcoords)
-    U = hyperspectral_training_objects(imghp.objN, nC, spec.ntrain; seed = spec.seed)
-    U_device = copyto!(similar(model.gim.padbuf, Float64, size(U)), U)
+    to_device(A) = copyto!(similar(model.gim.padbuf, Float64, size(A)), A)
+    train = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, spec.ntrain; seed = spec.seed)
+    test = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, ntest; seed = spec.seed + 1000)
+    U_device, ξ_device = to_device(train.U), to_device(train.ξ)
     cg = (; cg_reltol = spec.cg_reltol, cg_maxiter = spec.cg_maxiter)
+    noise = (; noise_scale = spec.noise_scale)
 
+    # MMA variables: the pillar widths, then (optimize_α) log α
     geoms_init_flat = vec(initialize_geoms(php, "uniform"))
-    loss_history, eval_seconds_history = Float64[], Float64[]
+    nα = spec.optimize_α ? 1 : 0
+    x_init = spec.optimize_α ? [geoms_init_flat; log(spec.α)] : copy(geoms_init_flat)
+    α_of(x) = spec.optimize_α ? exp(x[end]) : spec.α
+    geoms_of(x) = reshape(view(x, 1:Nuc^2), Nuc, Nuc)
+
+    loss_history, α_history, eval_seconds_history = Float64[], Float64[], Float64[]
     cg_iterations_history, cg_residual_history = Vector{Int}[], Vector{Float64}[]
-    best = (; loss = Inf, geoms_flat = copy(geoms_init_flat), eval = 0)
+    best = (; loss = Inf, x = copy(x_init), eval = 0)
     t_start = time()
     last_checkpoint = Ref(time())
 
     write_checkpoint() = begin
         tmp = joinpath(run_folder, "checkpoint.jld2.tmp")
-        jldsave(tmp; geoms_best_flat = best.geoms_flat, loss_best = best.loss, loss_best_eval = best.eval,
+        jldsave(tmp; geoms_best_flat = best.x[1:Nuc^2], α_best = α_of(best.x), loss_best = best.loss, loss_best_eval = best.eval,
             evaluations = length(loss_history), elapsed_seconds = time() - t_start,
-            loss_history, eval_seconds_history, cg_iterations_history, cg_residual_history,
+            loss_history, α_history, eval_seconds_history, cg_iterations_history, cg_residual_history,
             channels = ch, php, imghp, PSF_scale, design_settings, datetime)
         mv(tmp, joinpath(run_folder, "checkpoint.jld2"); force = true)
         last_checkpoint[] = time()
@@ -333,14 +404,18 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
 
     function objective(x, grad)
         t0 = time()
-        out = hyperspectral_loss_and_gradient(model, reshape(x, Nuc, Nuc), U_device, spec.α; gradient = length(grad) > 0, cg...)
-        length(grad) > 0 && (grad .= vec(out.∇geoms))
-        push!(loss_history, out.loss); push!(eval_seconds_history, time() - t0)
+        α = α_of(x)
+        out = hyperspectral_loss_and_gradient(model, geoms_of(x), U_device, α; ξ = ξ_device, noise..., gradient = length(grad) > 0, cg...)
+        if length(grad) > 0
+            grad[1:Nuc^2] .= vec(out.∇geoms)
+            spec.optimize_α && (grad[end] = out.dloss_dα * α)   # ∂/∂log α
+        end
+        push!(loss_history, out.loss); push!(α_history, α); push!(eval_seconds_history, time() - t0)
         push!(cg_iterations_history, out.cg_iterations); push!(cg_residual_history, out.cg_residual)
         n = length(loss_history)
-        out.loss < best.loss && (best = (; loss = out.loss, geoms_flat = copy(x), eval = n))
+        out.loss < best.loss && (best = (; loss = out.loss, x = copy(x), eval = n))
         if verbose && (n % log_every == 0 || n == 1)
-            println("eval $n  loss = $(out.loss)  best = $(best.loss)  CG iterations max = $(maximum(out.cg_iterations))  ",
+            println("eval $n  loss = $(out.loss)  best = $(best.loss)  α = $α  CG iterations max = $(maximum(out.cg_iterations))  ",
                     "s = $(round(eval_seconds_history[end], digits = 2))  elapsed s = $(round(time() - t_start, digits = 1))")
             flush(stdout)
         end
@@ -348,28 +423,44 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
         out.loss
     end
 
-    opt = Opt(:LD_MMA, Nuc^2)
-    opt.lower_bounds = fill(php.pillar_width_lb, Nuc^2)
-    opt.upper_bounds = fill(php.pillar_width_ub, Nuc^2)
+    opt = Opt(:LD_MMA, Nuc^2 + nα)
+    logα_halfwidth = spec.α_decades * log(10)
+    opt.lower_bounds = [fill(php.pillar_width_lb, Nuc^2); fill(log(spec.α) - logα_halfwidth, nα)]
+    opt.upper_bounds = [fill(php.pillar_width_ub, Nuc^2); fill(log(spec.α) + logα_halfwidth, nα)]
     opt.min_objective = objective
     opt.xtol_rel = spec.xtol_rel
     opt.maxeval = spec.maxeval
-    design_seconds = @elapsed (loss_opt, geoms_opt_flat, return_value) = NLopt.optimize(opt, geoms_init_flat)
+    design_seconds = @elapsed (_, _, return_value) = NLopt.optimize(opt, x_init)
     write_checkpoint()
-    verbose && @info "Done designing hyperspectral lens" design_seconds loss_opt return_value best.loss best.eval
+    verbose && @info "Done designing hyperspectral lens" design_seconds return_value best.loss best.eval α_best = α_of(best.x)
 
     # the best evaluated point (MMA's returned point is the best feasible one, so these agree)
-    geoms_opt_flat = best.geoms_flat
+    geoms_opt_flat = best.x[1:Nuc^2]
+    α_opt = α_of(best.x)
     loss_opt = best.loss
+
+    # held-out check: fresh objects and noise draws, initial and final lens (each at its own α)
+    test_loss(gflat, α) = hyperspectral_loss_and_gradient(model, reshape(gflat, Nuc, Nuc), to_device(test.U), α;
+        ξ = to_device(test.ξ), noise..., gradient = false, cg...).loss
+    test_loss_initial, test_loss_final = test_loss(geoms_init_flat, spec.α), test_loss(geoms_opt_flat, α_opt)
+    verbose && @info "Train / test loss" train_initial = loss_history[1] train_final = loss_opt test_loss_initial test_loss_final ntest
+
     results_file = joinpath(run_folder, "results.jld2")
-    jldsave(results_file; geoms_opt_flat, loss_opt, return_value = string(return_value), loss_history, eval_seconds_history,
-        cg_iterations_history, cg_residual_history, channels = ch, php, imghp, PSF_scale, design_settings, datetime, design_seconds,
-        objective_history = loss_history)
+    jldsave(results_file; geoms_opt_flat, α_opt, loss_opt, return_value = string(return_value), loss_history, α_history,
+        eval_seconds_history, cg_iterations_history, cg_residual_history, test_loss_initial, test_loss_final, ntest,
+        channels = ch, php, imghp, PSF_scale, design_settings, datetime, design_seconds, objective_history = loss_history)
     device === CuArray && _write_backend_note(run_folder)
 
     plot_geoms(geoms_opt_flat, php; savefile = joinpath(run_folder, "geoms.png"))
     plot_objective_function_history(loss_history; savefile = joinpath(run_folder, "loss_history.png"))
-    for (tag, gflat) in (("initial", geoms_init_flat), ("final", geoms_opt_flat))
+    if spec.optimize_α
+        fig, ax = subplots(figsize = (6, 4))
+        ax.semilogy(α_history); ax.set_xlabel("evaluation"); ax.set_ylabel("α")
+        ax.set_title("Tikhonov weight (optimized with the lens)"; fontsize = 10); ax.grid(true; which = "both", alpha = 0.3)
+        fig.savefig(joinpath(run_folder, "alpha_history.png"); dpi = 150, bbox_inches = "tight")
+        plotclose()
+    end
+    for (tag, gflat, α) in (("initial", geoms_init_flat, spec.α), ("final", geoms_opt_flat, α_opt))
         geoms = reshape(gflat, Nuc, Nuc)
         PSFs = _hs_PSF_grid(model, geoms)
         for (suffix, view) in (("crop48", (; crop = 48, bin = 1)), ("full", (; crop = typemax(Int), bin = 4)))
@@ -377,14 +468,18 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
                 title = "hyperspectral channel PSFs, $tag lens, PSF_scale = $(round(PSF_scale, sigdigits = 4))",
                 savefile = joinpath(run_folder, "PSFs_$(tag)_$(suffix).png"))
         end
+        # training object 1, reconstructed from its noisy image
         gpu_compute_fftPSFs!(model.pm, model.gim, geoms)
         ops = hyperspectral_ops(model.gim)
         u = U_device[:, :, :, 1]
-        Û, _, _ = hyperspectral_cg(x -> ops.adj(ops.fwd(x)) .+ spec.α .* x, ops.adj(ops.fwd(u)); reltol = spec.cg_reltol, maxiter = spec.cg_maxiter)
+        y = ops.fwd(u)
+        spec.noise_scale != 0 && (y = y .+ (spec.noise_scale * sum(y) / length(y)) .* ξ_device[:, :, 1])
+        Û, _, _ = hyperspectral_cg(x -> ops.adj(ops.fwd(x)) .+ α .* x, ops.adj(y); reltol = spec.cg_reltol, maxiter = spec.cg_maxiter)
         R = u .- Û
         _plot_hs_reconstruction(Array(u), Array(Û), ch, sqrt(dot(R, R)) / sqrt(dot(u, u));
             savefile = joinpath(run_folder, "reconstruction_$(tag).png"))
     end
     verbose && @info "Saved results" results_file
-    (; results_file, run_folder, loss_opt, geoms_opt_flat, return_value, loss_history, design_settings, channels = ch)
+    (; results_file, run_folder, loss_opt, α_opt, geoms_opt_flat, return_value, loss_history, α_history,
+       test_loss_initial, test_loss_final, design_settings, channels = ch)
 end
