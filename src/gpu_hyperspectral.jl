@@ -362,10 +362,14 @@ end
 
 # Truth vs reconstruction of one object, every channel: two rows of n_channels panels
 # (rows: truth, reconstruction; one colour scale for all). label names the object, e.g. "training object 1".
-function _plot_hs_reconstruction(U1, Û1, ch, loss1; label = "training object 1", savefile)
+# The error (the loss's ‖u - Û‖ / ‖u‖, as a percent) is in the title for all channels together and
+# above each column for that channel alone.
+function _plot_hs_reconstruction(U1, Û1, ch; label = "training object 1", savefile)
     nC = size(U1, 3)
     nF = length(ch.freqs)
-    fig, axes = subplots(2, nC; figsize = (1.6 * nC + 1, 3.6), squeeze = false)
+    relerr(u, û) = norm(u .- û) / norm(u)
+    pct(e) = "$(round(100e, digits = 1))%"
+    fig, axes = subplots(2, nC; figsize = (1.6 * nC + 1, 3.8), squeeze = false)
     vmax = max(maximum(U1), maximum(Û1))
     for c in 1:nC
         iF, iZ = mod1(c, nF), cld(c, nF)
@@ -374,10 +378,12 @@ function _plot_hs_reconstruction(U1, Û1, ch, loss1; label = "training object 1"
             ax.imshow(A[:, :, c]; vmin = 0, vmax, cmap = "inferno")
             ax.tick_params(left = false, bottom = false, labelleft = false, labelbottom = false)
         end
-        axes[0, c - 1].set_title("$(round(ch.λ_μm[iF], digits = 2)) μm\n$(round(ch.z_μm[iZ] / 1e4, sigdigits = 3)) cm"; fontsize = 7)
+        axes[0, c - 1].set_title("$(round(ch.λ_μm[iF], digits = 2)) μm\n$(round(ch.z_μm[iZ] / 1e4, sigdigits = 3)) cm\n" *
+                                 "error $(pct(relerr(U1[:, :, c], Û1[:, :, c])))"; fontsize = 7)
     end
     axes[0, 0].set_ylabel("truth"); axes[1, 0].set_ylabel("reconstruction")
-    fig.suptitle("$label: relative error $(round(loss1, sigdigits = 3))"; fontsize = 9)
+    fig.suptitle("$label: error $(pct(relerr(U1, Û1))) (all channels)\n" *
+                 "error = ‖u − û‖ / ‖u‖; per channel above each column (the overall error is about their RMS)"; fontsize = 8, y = 1.04)
     fig.savefig(savefile; dpi = 150, bbox_inches = "tight")
     plotclose()
 end
@@ -525,8 +531,7 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
             y = ops.fwd(u)
             spec.noise_scale != 0 && (y = y .+ (spec.noise_scale * sum(y) / length(y)) .* ξs[:, :, 1])
             Û, _, _ = hyperspectral_cg(x -> ops.adj(ops.fwd(x)) .+ α .* x, ops.adj(y); reltol = spec.cg_reltol, maxiter = spec.cg_maxiter)
-            R = u .- Û
-            _plot_hs_reconstruction(Array(u), Array(Û), ch, sqrt(dot(R, R)) / sqrt(dot(u, u)); label = "$label, $tag lens",
+            _plot_hs_reconstruction(Array(u), Array(Û), ch; label = "$label, $tag lens",
                 savefile = joinpath(run_folder, "reconstruction_$(tag)_$(set).png"))
         end
     end
