@@ -244,10 +244,9 @@ function _add_Δgeoms_freq!(Δg, pm::GPUPSFModel, ΔPSF, iF, zc)
         pm.plan_fwd * pm.nearbuf
         pm.nearbuf .*= conj.(view(pm.Kn2f, :, :, iF))
         pm.plan_inv * pm.nearbuf
-        # one depth at a time, as a plain broadcast: a sum(...; dims = 3) over the lazy broadcast
-        # (the previous form) returned garbage gradients (~1e20-1e80) on the GPU at
-        # num_unit_cells = 2048 with one depth per chunk, while matching the CPU at 256
-        # (check_achromatic_gradients_gpu.jl, job 6491899)
+        # one depth at a time (equivalent to the earlier sum(...; dims = 3) form). The garbage gradients
+        # (~1e20-1e80) seen while writing this came from a faulty V100 on d-14-2-1 (GPU 0; node check
+        # job 6493119), not from either form -- that node is excluded in the GPU job scripts.
         for (j, iz) in enumerate(zr)
             Δt .+= conj.(efield_point_source.(pm.gridx, reshape(pm.gridx, 1, Nuc), pm.zc[iz], pm.kinc[iF])) .*
                    view(pm.nearbuf, 1:Nuc, 1:Nuc, j)
