@@ -149,9 +149,7 @@ else
             E.hyperspectral_design_settings(spec, E.hyperspectral_channels(php, imghp, nf, nz), setup.PSF_scale)), Some(nothing))
     if existing === nothing
         out = E.design_hyperspectral_lens_gpu(php, imghp, spec, setup.PSF_scale; device, zchunk = min(nz, zchunk))
-        println("run_folder = ", out.run_folder)
-        println("loss: initial = $(out.loss_history[1])   final = $(out.loss_opt)   evaluations = $(length(out.loss_history))   return = $(out.return_value)")
-        println("α: initial = $(spec.α)   final = $(out.α_opt)   test loss (fresh objects + noise): initial = $(out.test_loss_initial)   final = $(out.test_loss_final)")
+        print(out.summary)
     else
         println("already designed: ", existing, " -- not redesigning")
     end

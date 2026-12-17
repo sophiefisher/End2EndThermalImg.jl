@@ -326,9 +326,43 @@ function _hs_PSF_grid(model, geoms)
     gpu_PSFs_grid(model.pm)
 end
 
-# Truth vs reconstruction of one training object, every channel: two rows of n_channels panels
-# (rows: truth, reconstruction; one colour scale for all).
-function _plot_hs_reconstruction(U1, Û1, ch, loss1; savefile)
+# Training loss at every evaluation and test loss at every test_every-th one, with the final
+# (best) lens's test loss marked.
+function _plot_hs_loss_history(loss_history, test_evals, test_history, best_eval, test_loss_final, ntrain, ntest; savefile)
+    fig, ax = subplots(figsize = (7, 4.5))
+    ax.plot(1:length(loss_history), loss_history; lw = 1, color = "C0", label = "training ($ntrain objects, fixed noise draws)")
+    ax.plot(test_evals, test_history; marker = "o", ms = 3, lw = 1.2, color = "C1", label = "test ($ntest new objects and noise draws)")
+    ax.plot([best_eval], [test_loss_final]; marker = "*", ms = 12, ls = "none", color = "C3",
+            label = "test, final lens (best, eval $best_eval): $(round(test_loss_final, sigdigits = 4))")
+    ax.axhline(loss_history[best_eval]; color = "C0", ls = ":", lw = 1,
+               label = "training, final lens: $(round(loss_history[best_eval], sigdigits = 4))")
+    ax.set_xlabel("evaluation"); ax.set_ylabel("loss")
+    ax.set_title("hyperspectral design: training vs test loss"; fontsize = 10)
+    ax.grid(true; alpha = 0.3); ax.legend(fontsize = 8)
+    fig.savefig(savefile; dpi = 150, bbox_inches = "tight")
+    plotclose()
+end
+
+function _hs_summary_text(; run_folder, spec, ntest, return_value, n_evals, best_eval, α_opt,
+                          train_initial, train_final, test_loss_initial, test_loss_final, design_seconds)
+    f(x) = rpad(string(round(x, sigdigits = 5)), 12)
+    train_label = rpad("training ($(spec.ntrain) objects, fixed noise draws)", 46)
+    test_label = rpad("test ($ntest new objects and noise draws)", 46)
+    """
+    run_folder = $run_folder
+    evaluations = $n_evals, return value = $return_value, final lens = best evaluation ($best_eval)
+    design time = $(round(design_seconds / 60, digits = 1)) min
+    α: initial = $(round(spec.α, sigdigits = 5)), final = $(round(α_opt, sigdigits = 5))$(spec.optimize_α ? "" : " (fixed)")
+    $(rpad("loss", 46))$(rpad("initial", 12))final
+    $train_label$(f(train_initial))$(f(train_final))
+    $test_label$(f(test_loss_initial))$(f(test_loss_final))
+    test - training at the final lens = $(round(test_loss_final - train_final, sigdigits = 4))
+    """
+end
+
+# Truth vs reconstruction of one object, every channel: two rows of n_channels panels
+# (rows: truth, reconstruction; one colour scale for all). label names the object, e.g. "training object 1".
+function _plot_hs_reconstruction(U1, Û1, ch, loss1; label = "training object 1", savefile)
     nC = size(U1, 3)
     nF = length(ch.freqs)
     fig, axes = subplots(2, nC; figsize = (1.6 * nC + 1, 3.6), squeeze = false)
@@ -343,7 +377,7 @@ function _plot_hs_reconstruction(U1, Û1, ch, loss1; savefile)
         axes[0, c - 1].set_title("$(round(ch.λ_μm[iF], digits = 2)) μm\n$(round(ch.z_μm[iZ] / 1e4, sigdigits = 3)) cm"; fontsize = 7)
     end
     axes[0, 0].set_ylabel("truth"); axes[1, 0].set_ylabel("reconstruction")
-    fig.suptitle("training object 1: relative error $(round(loss1, sigdigits = 3))"; fontsize = 9)
+    fig.suptitle("$label: relative error $(round(loss1, sigdigits = 3))"; fontsize = 9)
     fig.savefig(savefile; dpi = 150, bbox_inches = "tight")
     plotclose()
 end
@@ -355,13 +389,16 @@ Designs the hyperspectral lens `spec` from the uniform lens (LD_MMA, E2E_Julia's
 training images; with spec.optimize_α, over [pillar widths; log α]) and saves
 inversedesign/hyperspectral_lens_<datetime>/: results.jld2 (geoms_opt_flat, α_opt, histories,
 channels, design_settings, train/test losses), checkpoint.jld2 (best point so far, rewritten every
-checkpoint_every evaluations or checkpoint_seconds), geoms.png, loss_history.png,
-alpha_history.png, channel PSF mosaics (initial, final) and a training-object reconstruction
-(initial, final). The test loss (initial and final lens, each at its α) is on ntest fresh objects
-and noise draws (seed spec.seed + 1000) -- a check that the design did not fit its fixed noise draws.
+checkpoint_every evaluations or checkpoint_seconds), summary.txt (training and test loss, α),
+geoms.png, loss_history.png (training and test), alpha_history.png, channel PSF mosaics
+(initial, final) and reconstructions of training object 1 and test object 1 (initial, final).
+The test loss is on ntest fresh objects and noise draws (seed spec.seed + 1000), at evaluation 1
+and every test_every evaluations (the current point, at its α) and at the final lens -- a check
+that the design did not fit its fixed training objects and noise draws.
 """
 function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_scale; device = CuArray, verbose = true, ntest = 16,
-                                       log_every = 10, checkpoint_every = 50, checkpoint_seconds = 1800.0, zchunk = spec.n_depths)
+                                       log_every = 10, checkpoint_every = 50, test_every = checkpoint_every, checkpoint_seconds = 1800.0,
+                                       zchunk = spec.n_depths)
     datetime = now()
     root = ensure_inversedesign_folder()
     run_folder = joinpath(root, "hyperspectral_lens_$(datetime)")
@@ -376,8 +413,11 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
     train = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, spec.ntrain; seed = spec.seed)
     test = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, ntest; seed = spec.seed + 1000)
     U_device, ξ_device = to_device(train.U), to_device(train.ξ)
+    Ut_device, ξt_device = to_device(test.U), to_device(test.ξ)
     cg = (; cg_reltol = spec.cg_reltol, cg_maxiter = spec.cg_maxiter)
     noise = (; noise_scale = spec.noise_scale)
+    test_loss(geoms, α) = hyperspectral_loss_and_gradient(model, geoms, Ut_device, α; ξ = ξt_device, noise..., gradient = false, cg...).loss
+    test_loss_evals, test_loss_history = Int[], Float64[]
 
     # MMA variables: the pillar widths, then (optimize_α) log α
     geoms_init_flat = vec(initialize_geoms(php, "uniform"))
@@ -397,7 +437,7 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
         jldsave(tmp; geoms_best_flat = best.x[1:Nuc^2], α_best = α_of(best.x), loss_best = best.loss, loss_best_eval = best.eval,
             evaluations = length(loss_history), elapsed_seconds = time() - t_start,
             loss_history, α_history, eval_seconds_history, cg_iterations_history, cg_residual_history,
-            channels = ch, php, imghp, PSF_scale, design_settings, datetime)
+            test_loss_evals, test_loss_history, ntest, channels = ch, php, imghp, PSF_scale, design_settings, datetime)
         mv(tmp, joinpath(run_folder, "checkpoint.jld2"); force = true)
         last_checkpoint[] = time()
     end
@@ -414,8 +454,11 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
         push!(cg_iterations_history, out.cg_iterations); push!(cg_residual_history, out.cg_residual)
         n = length(loss_history)
         out.loss < best.loss && (best = (; loss = out.loss, x = copy(x), eval = n))
+        tested = n == 1 || n % test_every == 0
+        tested && (push!(test_loss_evals, n); push!(test_loss_history, test_loss(geoms_of(x), α)))
         if verbose && (n % log_every == 0 || n == 1)
             println("eval $n  loss = $(out.loss)  best = $(best.loss)  α = $α  CG iterations max = $(maximum(out.cg_iterations))  ",
+                    tested ? "test loss = $(test_loss_history[end])  " : "",
                     "s = $(round(eval_seconds_history[end], digits = 2))  elapsed s = $(round(time() - t_start, digits = 1))")
             flush(stdout)
         end
@@ -439,20 +482,25 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
     α_opt = α_of(best.x)
     loss_opt = best.loss
 
-    # held-out check: fresh objects and noise draws, initial and final lens (each at its own α)
-    test_loss(gflat, α) = hyperspectral_loss_and_gradient(model, reshape(gflat, Nuc, Nuc), to_device(test.U), α;
-        ξ = to_device(test.ξ), noise..., gradient = false, cg...).loss
-    test_loss_initial, test_loss_final = test_loss(geoms_init_flat, spec.α), test_loss(geoms_opt_flat, α_opt)
+    # held-out check: fresh objects and noise draws, initial lens (evaluation 1) and final lens, each at its own α
+    test_loss_initial = test_loss_history[1]
+    test_loss_final = best.eval in test_loss_evals ? test_loss_history[findfirst(==(best.eval), test_loss_evals)] :
+                      test_loss(geoms_of(best.x), α_opt)
     verbose && @info "Train / test loss" train_initial = loss_history[1] train_final = loss_opt test_loss_initial test_loss_final ntest
 
     results_file = joinpath(run_folder, "results.jld2")
     jldsave(results_file; geoms_opt_flat, α_opt, loss_opt, return_value = string(return_value), loss_history, α_history,
         eval_seconds_history, cg_iterations_history, cg_residual_history, test_loss_initial, test_loss_final, ntest,
+        test_loss_evals, test_loss_history, best_eval = best.eval,
         channels = ch, php, imghp, PSF_scale, design_settings, datetime, design_seconds, objective_history = loss_history)
     device === CuArray && _write_backend_note(run_folder)
+    summary = _hs_summary_text(; run_folder, spec, ntest, return_value, n_evals = length(loss_history), best_eval = best.eval, α_opt,
+        train_initial = loss_history[1], train_final = loss_opt, test_loss_initial, test_loss_final, design_seconds)
+    write(joinpath(run_folder, "summary.txt"), summary)
 
     plot_geoms(geoms_opt_flat, php; savefile = joinpath(run_folder, "geoms.png"))
-    plot_objective_function_history(loss_history; savefile = joinpath(run_folder, "loss_history.png"))
+    _plot_hs_loss_history(loss_history, test_loss_evals, test_loss_history, best.eval, test_loss_final, spec.ntrain, ntest;
+        savefile = joinpath(run_folder, "loss_history.png"))
     if spec.optimize_α
         fig, ax = subplots(figsize = (6, 4))
         ax.semilogy(α_history); ax.set_xlabel("evaluation"); ax.set_ylabel("α")
@@ -468,18 +516,21 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
                 title = "hyperspectral channel PSFs, $tag lens, PSF_scale = $(round(PSF_scale, sigdigits = 4))",
                 savefile = joinpath(run_folder, "PSFs_$(tag)_$(suffix).png"))
         end
-        # training object 1, reconstructed from its noisy image
+        # training object 1 and test object 1, each reconstructed from its noisy image
         gpu_compute_fftPSFs!(model.pm, model.gim, geoms)
         ops = hyperspectral_ops(model.gim)
-        u = U_device[:, :, :, 1]
-        y = ops.fwd(u)
-        spec.noise_scale != 0 && (y = y .+ (spec.noise_scale * sum(y) / length(y)) .* ξ_device[:, :, 1])
-        Û, _, _ = hyperspectral_cg(x -> ops.adj(ops.fwd(x)) .+ α .* x, ops.adj(y); reltol = spec.cg_reltol, maxiter = spec.cg_maxiter)
-        R = u .- Û
-        _plot_hs_reconstruction(Array(u), Array(Û), ch, sqrt(dot(R, R)) / sqrt(dot(u, u));
-            savefile = joinpath(run_folder, "reconstruction_$(tag).png"))
+        for (set, label, Us, ξs) in (("train", "training object 1", U_device, ξ_device),
+                                     ("test", "test object 1 (not used in training)", Ut_device, ξt_device))
+            u = Us[:, :, :, 1]
+            y = ops.fwd(u)
+            spec.noise_scale != 0 && (y = y .+ (spec.noise_scale * sum(y) / length(y)) .* ξs[:, :, 1])
+            Û, _, _ = hyperspectral_cg(x -> ops.adj(ops.fwd(x)) .+ α .* x, ops.adj(y); reltol = spec.cg_reltol, maxiter = spec.cg_maxiter)
+            R = u .- Û
+            _plot_hs_reconstruction(Array(u), Array(Û), ch, sqrt(dot(R, R)) / sqrt(dot(u, u)); label = "$label, $tag lens",
+                savefile = joinpath(run_folder, "reconstruction_$(tag)_$(set).png"))
+        end
     end
     verbose && @info "Saved results" results_file
     (; results_file, run_folder, loss_opt, α_opt, geoms_opt_flat, return_value, loss_history, α_history,
-       test_loss_initial, test_loss_final, design_settings, channels = ch)
+       test_loss_initial, test_loss_final, test_loss_evals, test_loss_history, summary, design_settings, channels = ch)
 end

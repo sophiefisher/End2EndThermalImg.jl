@@ -103,8 +103,12 @@ function lens_geoms(s::HyperspectralLens, php, imghp, setup; device = CuArray, f
         verbose && @info "Using hyperspectral design from inversedesign/" match
     end
     saved = JLD2.load(joinpath(match, "results.jld2"))
+    # designs from before summary.txt existed have no summary (and a training-only loss plot)
+    summary_file = joinpath(match, "summary.txt")
     (; geoms = unflatten_square_matrix(saved["geoms_opt_flat"]), source = match,
-       design = (; objective_history = saved["loss_history"], return_value = saved["return_value"], run_folder = match))
+       design = (; objective_history = saved["loss_history"], return_value = saved["return_value"], run_folder = match,
+                 summary = isfile(summary_file) ? read(summary_file, String) : "",
+                 history_plot = haskey(saved, "test_loss_history") ? joinpath(match, "loss_history.png") : ""))
 end
 lens_geoms(s::HyperspectralLens, php, imghp; kwargs...) =
     error("a HyperspectralLens is designed at the setup's PSF_scale -- get it through the library (library_lens), which passes the setup")
@@ -303,11 +307,17 @@ function _create_lens_entry(setup, g, geoms, php, imghp; kind, spec_text, source
         if design !== nothing
             println(io, "design: ", length(design.objective_history), " evaluations, return value ", design.return_value,
                     ", final objective ", isempty(design.objective_history) ? NaN : design.objective_history[end])
+            isempty(get(design, :summary, "")) || print(io, "design summary:\n", design.summary)
         end
         println(io, isempty(spec_text) ? "spec: none (found by geoms hash)" : "spec:\n" * spec_text)
     end
     plot_geoms(geoms_flat, php; savefile = joinpath(dir, "geoms.png"))
-    isempty(design_history) || plot_objective_function_history(design_history; savefile = joinpath(dir, "design_objective_history.png"))
+    history_plot = design === nothing ? "" : get(design, :history_plot, "")
+    if !isempty(history_plot) && isfile(history_plot)
+        cp(history_plot, joinpath(dir, "design_objective_history.png"); force = true)   # training and test loss
+    else
+        isempty(design_history) || plot_objective_function_history(design_history; savefile = joinpath(dir, "design_objective_history.png"))
+    end
     gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
     PSFs = gpu_PSFs_at(g, geoms)
     lens_title = "$kind lens ($geoms_hash), PSF_scale = $(round(setup.PSF_scale, sigdigits = 4))"
