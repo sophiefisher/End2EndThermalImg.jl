@@ -34,6 +34,8 @@ const E = End2EndThermalImg
 #   E2E_HS_NOISE        RelativeNoise scale of the training images (default 0.01; 0 = noise-free)
 #   E2E_HS_ALPHAS_REL   sweep: "+"-separated α / d̄ values (default 1e-6 ... 10, half decades)
 #   E2E_HS_NTRAIN       training objects (default 4)       E2E_HS_SEED      their seed (default 1)
+#   E2E_HS_BLUR_PX      > 0: training/test objects Gaussian-blurred with this σ in object pixels,
+#                       rank-mapped back to uniform [0, 1] (default 0, unblurred)
 #   E2E_HS_MAXEVAL      design evaluations (default 1000)  E2E_HS_CG_RELTOL (default 1e-8)
 #   E2E_HS_CG_MAXITER   (default 1000)                     E2E_ZCHUNK       (default 9)
 #   E2E_DEVICE          cpu: run on plain Arrays (tiny local tests; default gpu)
@@ -58,6 +60,7 @@ end
 configs = parse_channels(get(ENV, "E2E_HS_CHANNELS", mode == "sweep" ? "4x4+16x1+8x2+2x8+1x16" : "4x4"))
 ntrain = parse(Int, get(ENV, "E2E_HS_NTRAIN", "4"))
 seed = parse(Int, get(ENV, "E2E_HS_SEED", "1"))
+blur_px = parse(Float64, get(ENV, "E2E_HS_BLUR_PX", "0"))
 maxeval = parse(Int, get(ENV, "E2E_HS_MAXEVAL", "1000"))
 cg_reltol = parse(Float64, get(ENV, "E2E_HS_CG_RELTOL", "1e-8"))
 cg_maxiter = parse(Int, get(ENV, "E2E_HS_CG_MAXITER", "1000"))
@@ -73,7 +76,7 @@ for (label, x) in ((:php, php), (:imghp, imghp))
     println()
 end
 println("mode = $mode   channels = $configs   ntrain = $ntrain   seed = $seed   cg_reltol = $cg_reltol   cg_maxiter = $cg_maxiter")
-println("noise_scale = $noise_scale   optimize_α = $optimize_α   α_decades = $α_decades")
+println("noise_scale = $noise_scale   optimize_α = $optimize_α   α_decades = $α_decades   blur_px = $blur_px")
 for (nf, nz) in configs
     nf * nz * imghp.objN^2 > imghp.imgN^2 &&
         println("NOTE: $(nf)x$(nz) = $(nf * nz) channels: $(nf * nz * imghp.objN^2) unknowns > $(imghp.imgN^2) image pixels (underdetermined)")
@@ -88,7 +91,7 @@ geoms_uniform = E.initialize_geoms(php, "uniform")
 # d̄ = mean diag(AᵀA) and the noise-matched α
 function uniform_lens_scale(nf, nz)
     model = E.hyperspectral_model(php, imghp, nf, nz, setup.PSF_scale; device, zchunk = nz)
-    ts = E.hyperspectral_training_set(imghp.objN, imghp.imgN, nf * nz, ntrain; seed)
+    ts = E.hyperspectral_training_set(imghp.objN, imghp.imgN, nf * nz, ntrain; seed, blur_px)
     U_device, ξ_device = device(ts.U), device(ts.ξ)
     d̄ = E.hyperspectral_mean_diag(model, geoms_uniform)
     α_noise = noise_scale == 0 ? NaN : E.hyperspectral_noise_α(model, geoms_uniform, U_device, noise_scale)
@@ -137,7 +140,7 @@ else
     end
     println("starting α = $α  (", α / s.d̄, " d̄; noise-matched α = ", s.α_noise, ")")
     s = nothing; GC.gc(true); device === CuArray && CUDA.reclaim()
-    spec = HyperspectralLens(; n_freqs = nf, n_depths = nz, α, optimize_α, α_decades, noise_scale, ntrain, seed, maxeval, cg_reltol, cg_maxiter)
+    spec = HyperspectralLens(; n_freqs = nf, n_depths = nz, α, optimize_α, α_decades, noise_scale, ntrain, seed, blur_px, maxeval, cg_reltol, cg_maxiter)
     println("\n--- design $(nf)x$(nz) ---")
     spec_text = E.lens_spec_text(spec, php, imghp)
     print(spec_text)

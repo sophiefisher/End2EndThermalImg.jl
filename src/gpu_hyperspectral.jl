@@ -100,18 +100,41 @@ UniformlyRandomObject training objects).
 hyperspectral_training_objects(objN, n_channels, ntrain; seed) = hyperspectral_training_set(objN, 0, n_channels, ntrain; seed).U
 
 """
-    hyperspectral_training_set(objN, imgN, n_channels, ntrain; seed)
+    hyperspectral_training_set(objN, imgN, n_channels, ntrain; seed, blur_px = 0.0)
 
 (; U, ξ): the training objects (as hyperspectral_training_objects) and, drawn after them from the
 same Xoshiro(seed) stream, one standard-normal imgN x imgN noise draw per object (fixed for the whole
 design, so the objective is deterministic for MMA). U does not depend on imgN.
+
+blur_px > 0: each object channel is then blurred with a periodic Gaussian of standard deviation
+blur_px pixels and rank-mapped back to uniform [0, 1] (the k-th smallest of n pixels becomes
+(k - 1/2)/n). Each pixel's distribution stays uniform [0, 1] -- the same mean, E[U²] and so
+noise-matched α as the unblurred objects -- and only the spatial correlation changes. The noise
+draws ξ are the same as unblurred.
 """
-function hyperspectral_training_set(objN, imgN, n_channels, ntrain; seed)
+function hyperspectral_training_set(objN, imgN, n_channels, ntrain; seed, blur_px = 0.0)
     rng = Xoshiro(seed)
     U = rand(rng, objN, objN, n_channels, ntrain)
     ξ = randn(rng, imgN, imgN, ntrain)
+    blur_px > 0 && _blur_to_uniform!(U, blur_px)
     (; U, ξ)
 end
+
+function _blur_to_uniform!(U, σ)
+    n1, n2 = size(U, 1), size(U, 2)
+    g(n) = [exp(-min(i, n - i)^2 / (2σ^2)) for i in 0:n - 1]   # periodic Gaussian
+    K = fft(g(n1) * g(n2)')
+    for idx in CartesianIndices(size(U)[3:end])
+        B = real(ifft(fft(U[:, :, idx]) .* K))
+        r = invperm(sortperm(vec(B)))
+        U[:, :, idx] .= reshape((r .- 0.5) ./ length(r), n1, n2)
+    end
+    U
+end
+
+# description of the training objects (design settings and the library's spec text)
+hyperspectral_training_objects_text(blur_px) =
+    blur_px > 0 ? "uniform [0, 1], Gaussian-blurred (σ = $(blur_px) px), rank-mapped back to uniform [0, 1]" : "uniform [0, 1]"
 
 # ---------------------------------------------------------------------------------------------
 # reconstruction, loss and its gradient w.r.t. the PSFs -- written against an `ops` NamedTuple so
@@ -297,11 +320,13 @@ end
 # the design
 
 # Settings that determine a design (matched as a whole by find_matching_hyperspectral_design).
+# blur_px is included only when > 0, so unblurred designs keep their earlier settings (and still match).
 function hyperspectral_design_settings(s::HyperspectralLens, ch, PSF_scale)
-    (; s.n_freqs, s.n_depths, s.α, s.optimize_α, s.α_decades, s.noise_scale, s.ntrain, s.seed, s.maxeval, s.xtol_rel,
-       s.cg_reltol, s.cg_maxiter, design_start = "uniform", training_objects = "uniform [0, 1]",
+    settings = (; s.n_freqs, s.n_depths, s.α, s.optimize_α, s.α_decades, s.noise_scale, s.ntrain, s.seed, s.maxeval, s.xtol_rel,
+       s.cg_reltol, s.cg_maxiter, design_start = "uniform", training_objects = hyperspectral_training_objects_text(s.blur_px),
        training_noise = "RelativeNoise, one fixed draw per object", PSF_scale,
        λ_μm = collect(ch.λ_μm), z_μm = collect(ch.z_μm))
+    s.blur_px > 0 ? merge(settings, (; s.blur_px)) : settings
 end
 
 const HYPERSPECTRAL_DESIGN_IMGHP_FIELDS = (:objN, :imgN, :binN, :sampleN, :PSF_zlb_μm, :PSF_zub_μm)
@@ -505,8 +530,8 @@ function design_hyperspectral_lens_gpu(php, imghp, spec::HyperspectralLens, PSF_
     Nuc = php.num_unit_cells
     nC = length(ch.freqs) * length(ch.zcoords)
     to_device(A) = copyto!(similar(model.gim.padbuf, Float64, size(A)), A)
-    train = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, spec.ntrain; seed = spec.seed)
-    test = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, ntest; seed = spec.seed + 1000)
+    train = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, spec.ntrain; seed = spec.seed, spec.blur_px)
+    test = hyperspectral_training_set(imghp.objN, imghp.imgN, nC, ntest; seed = spec.seed + 1000, spec.blur_px)
     U_device, ξ_device = to_device(train.U), to_device(train.ξ)
     Ut_device, ξt_device = to_device(test.U), to_device(test.ξ)
     cg = (; cg_reltol = spec.cg_reltol, cg_maxiter = spec.cg_maxiter)

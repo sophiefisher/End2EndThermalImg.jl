@@ -362,6 +362,7 @@ optimize_α the Tikhonov weight is optimized with the pillar widths (in log α, 
     noise_scale::Float64 = 0.01   # RelativeNoise scale of the training images (0: noise-free, as in E2E_Julia)
     ntrain::Int = 4
     seed::Int = 1
+    blur_px::Float64 = 0.0        # > 0: training/test objects Gaussian-blurred (σ in object pixels), then rank-mapped back to uniform [0, 1]
     maxeval::Int = 1000
     xtol_rel::Float64 = 1e-8
     cg_reltol::Float64 = 1e-8     # CG stops at ‖r‖ ≤ cg_reltol ‖b‖ (1e-6 gave up to 2% gradient error in a finite-difference check, 1e-8 ≤ 0.04%) ...

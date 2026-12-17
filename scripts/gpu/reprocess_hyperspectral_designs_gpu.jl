@@ -15,7 +15,7 @@ for run_folder in split(ENV["E2E_RUN_FOLDERS"], ",")
     r = JLD2.load(joinpath(run_folder, "results.jld2"))
     ds, php, imghp, PSF_scale = r["design_settings"], r["php"], r["imghp"], r["PSF_scale"]
     spec = HyperspectralLens(; ds.n_freqs, ds.n_depths, ds.α, ds.optimize_α, ds.α_decades, ds.noise_scale, ds.ntrain,
-                             ds.seed, ds.maxeval, ds.xtol_rel, ds.cg_reltol, ds.cg_maxiter)
+                             ds.seed, blur_px = get(ds, :blur_px, 0.0), ds.maxeval, ds.xtol_rel, ds.cg_reltol, ds.cg_maxiter)
     @assert E.hyperspectral_design_settings(spec, E.hyperspectral_channels(php, imghp, spec.n_freqs, spec.n_depths), PSF_scale) == ds
     out = mkpath(joinpath(run_folder, "reprocessed"))
     model = E.hyperspectral_model(php, imghp, spec.n_freqs, spec.n_depths, PSF_scale; device = DEVICE)
@@ -23,8 +23,8 @@ for run_folder in split(ENV["E2E_RUN_FOLDERS"], ",")
     nC = spec.n_freqs * spec.n_depths
     ntest = r["ntest"]
     to_device(A) = copyto!(similar(model.gim.padbuf, Float64, size(A)), A)
-    train = E.hyperspectral_training_set(imghp.objN, imghp.imgN, nC, spec.ntrain; seed = spec.seed)
-    test = E.hyperspectral_training_set(imghp.objN, imghp.imgN, nC, ntest; seed = spec.seed + 1000)
+    train = E.hyperspectral_training_set(imghp.objN, imghp.imgN, nC, spec.ntrain; seed = spec.seed, spec.blur_px)
+    test = E.hyperspectral_training_set(imghp.objN, imghp.imgN, nC, ntest; seed = spec.seed + 1000, spec.blur_px)
     cg = (; cg_reltol = spec.cg_reltol, cg_maxiter = spec.cg_maxiter)
     noise = (; noise_scale = spec.noise_scale)
     Nuc = php.num_unit_cells
