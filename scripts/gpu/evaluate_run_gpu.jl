@@ -16,6 +16,11 @@ const E = End2EndThermalImg
 #                    imaging and reconstruction settings always come from the run's checkpoint);
 #                    without it, or for whichever it doesn't define, the defaults
 #                    TuneHyperParams() / EvaluateHyperParams() are used
+#   E2E_EXTRA_BASELINES  more baselines, added after evalhp.baselines: names of existing lens entries
+#                    in the run's setup folder of the library, separated by "+" (sbatch --export splits
+#                    on commas), e.g. hyperspectral_9e4a0ad6+hyperspectral_ef315aae; each spec is
+#                    rebuilt from the entry's saved settings (lens_spec_from_entry). Tune them
+#                    beforehand (run_tune_baseline_gpu.sh, one job each) to keep this job short.
 #   E2E_ZCHUNK       PSF depths per batched n2f FFT (default 9)
 
 global_logger(ConsoleLogger(stdout))
@@ -48,6 +53,16 @@ end
 
 println("\n--- setup ---")
 @time g = E.gpu_setup(php, imghp; zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9")))
+
+extra = split(get(ENV, "E2E_EXTRA_BASELINES", ""), '+'; keepempty = false)
+if !isempty(extra)
+    setup = E.baseline_setup(g, php, imghp, state.rechp)
+    extra_specs = [E.lens_spec_from_entry(joinpath(setup.dir, name), php, imghp) for name in extra]
+    evalhp = EvaluateHyperParams(; (f => getfield(evalhp, f) for f in fieldnames(EvaluateHyperParams))..., baselines = [evalhp.baselines; extra_specs])
+    println("extra baselines (E2E_EXTRA_BASELINES): ", join(E.lens_label.(extra_specs), ", "))
+    E.write_param_lines(stdout, :evalhp, evalhp)
+    println()
+end
 
 println("\n--- evaluating ---")
 @time out = E.evaluate_run_gpu(g, run_folder, tunehp, evalhp; extra_test_objects = E.default_extra_test_objects(php, imghp))

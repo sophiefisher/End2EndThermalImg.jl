@@ -14,7 +14,10 @@ const E = End2EndThermalImg
 #   E2E_PARAMS          parameter-set file (default scripts/params/production_10-30cm.jl). Its
 #                       `tunehp` is used if it defines one, else TuneHyperParams() defaults.
 #   E2E_LENS            lenses to tune, separated by "+" (sbatch --export splits on commas):
-#                       uniform, monochromatic, achromatic (default "uniform+monochromatic")
+#                       uniform, monochromatic, achromatic, or the name of an existing lens entry in
+#                       this setup's library folder (e.g. hyperspectral_9e4a0ad6), whose spec is
+#                       rebuilt from its saved settings (lens_spec_from_entry) -- one sbatch per lens
+#                       tunes several in parallel (default "uniform+monochromatic")
 #   E2E_FORCE_REDESIGN  "1": design the monochromatic / achromatic lens anew (a new library entry)
 #                       even if one exists
 #   E2E_ZCHUNK          PSF depths per batched n2f FFT (default 9)
@@ -31,12 +34,6 @@ include(params_file)
 tunehp = @isdefined(tunehp) ? tunehp : TuneHyperParams()
 
 lens_names = split(get(ENV, "E2E_LENS", "uniform+monochromatic"), '+'; keepempty = false)
-specs = map(lens_names) do name
-    name == "uniform" ? UniformLens() :
-    name == "monochromatic" ? MonochromaticLens() :
-    name == "achromatic" ? AchromaticLens() :
-    error("E2E_LENS: unknown lens \"$name\" (expected uniform, monochromatic or achromatic)")
-end
 force_redesign = get(ENV, "E2E_FORCE_REDESIGN", "0") == "1"
 zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9"))
 
@@ -45,16 +42,28 @@ for (label, x) in ((:php, php), (:imghp, imghp), (:rechp, rechp), (:tunehp, tune
     E.write_param_lines(stdout, label, x)
     println()
 end
-println("lenses = ", specs, "   force_redesign = ", force_redesign)
+println("lenses = ", lens_names, "   force_redesign = ", force_redesign)
 
 println("\n--- setup ---")
 @time g = E.gpu_setup(php, imghp; zchunk)
 
 setup = E.baseline_setup(g, php, imghp, rechp)
-for spec in specs
-    println("\n--- ", E.lens_kind(spec), " lens ---")
+specs = map(lens_names) do name
+    name == "uniform" ? UniformLens() :
+    name == "monochromatic" ? MonochromaticLens() :
+    name == "achromatic" ? AchromaticLens() :
+    isdir(joinpath(setup.dir, name)) ? E.lens_spec_from_entry(joinpath(setup.dir, name), php, imghp) :
+    error("E2E_LENS: unknown lens \"$name\" (expected uniform, monochromatic, achromatic or a lens entry in $(setup.dir))")
+end
+println("specs = ", specs)
+entries = [name in ("uniform", "monochromatic", "achromatic") ? "" : name for name in lens_names]
+force_redesign && any(!isempty, entries) && error("E2E_FORCE_REDESIGN = 1 with a lens entry in E2E_LENS would design that lens anew -- not allowed")
+for (spec, entry) in zip(specs, entries)
+    println("\n--- ", E.lens_label(spec), " lens ---")
     t = @elapsed begin
         lens = E.library_lens(setup, spec, g, php, imghp; force_redesign)
+        isempty(entry) || basename(lens.dir) == entry ||
+            @warn "the library resolved this spec to a newer entry with the same settings" requested = entry used = basename(lens.dir)
         fresh = !E._complete(joinpath(lens.dir, E.tune_folder_name(tunehp)))
         tuning = E.library_tuning(setup, lens, tunehp, g, jhp)
     end

@@ -151,6 +151,45 @@ end
 lens_geoms(s::HyperspectralLens, php, imghp; kwargs...) =
     error("a HyperspectralLens is designed at the setup's PSF_scale -- get it through the library (library_lens), which passes the setup")
 
+# Short name for a lens in evaluation tables and plots: distinct for each hyperspectral
+# configuration, so several of them can be compared in one evaluation.
+lens_label(spec::AbstractLensSpec) = lens_kind(spec)
+lens_label(s::HyperspectralLens) = "hyperspectral $(s.n_freqs)×$(s.n_depths)" * (s.blur_px > 0 ? " (blur $(s.blur_px) px)" : "")
+
+const _LENS_SPEC_TYPES = (UniformLens, MonochromaticLens, AchromaticLens, HyperspectralLens)
+
+"""
+    lens_spec_from_entry(dir, php, imghp) -> AbstractLensSpec
+
+The spec a library lens entry (a folder in a setup, e.g. baselines/<setup>/hyperspectral_9e4a0ad6)
+was made from, rebuilt from its saved spec text -- so an existing entry can be tuned or used as an
+evaluation baseline without typing in its settings (for a hyperspectral lens, α is the design's
+starting α, which has no default). Errors unless the rebuilt spec gives back exactly that text,
+i.e. unless library_lens will find this entry rather than design a new lens.
+"""
+function lens_spec_from_entry(dir, php, imghp)
+    isfile(joinpath(dir, "lens.jld2")) || error("$dir is not a library lens entry (no lens.jld2)")
+    text = JLD2.load(joinpath(dir, "lens.jld2"), "spec_text")
+    isempty(text) && error("$dir was added by its geoms (e.g. an end-to-end lens), not from a spec")
+    lines = split(chomp(text), '\n')
+    m = match(r"^spec = (\w+)\(\)$", lines[1])
+    m === nothing && error("$dir: unexpected spec text (first line \"$(lines[1])\")")
+    i = findfirst(t -> string(nameof(t)) == m[1], _LENS_SPEC_TYPES)
+    i === nothing && error("$dir: unknown lens spec type $(m[1])")
+    T = _LENS_SPEC_TYPES[i]
+    kwargs = Dict{Symbol, Any}()
+    for line in lines[2:end]
+        k = findfirst(" = ", line)
+        k === nothing && continue
+        f = Symbol(line[1:prevind(line, first(k))])
+        f in fieldnames(T) && (kwargs[f] = parse(fieldtype(T, f), line[nextind(line, last(k)):end]))
+    end
+    spec = T(; kwargs...)
+    lens_spec_text(spec, php, imghp) == text ||
+        error("$dir: the spec rebuilt from its text ($spec) does not reproduce that text exactly (made with other settings or code?)")
+    spec
+end
+
 # ---------------------------------------------------------------------------------------------
 # hashing, locks, small file helpers
 
@@ -768,6 +807,7 @@ run_folder/baselines_used/. Returns (; dir, categories, summary).
 function evaluate_run_gpu(g, run_folder, tunehp::TuneHyperParams, evalhp::EvaluateHyperParams;
                           extra_test_objects = Pair{String, AbstractObjectType}[], device = g.gim.device, verbose = true)
     t_start = time()
+    allunique(lens_label.(evalhp.baselines)) || error("evalhp.baselines: two baselines share a label: $(lens_label.(evalhp.baselines))")
     state = load_checkpoint_state(run_folder)
     php, imghp, rechp = state.php, state.imghp, state.rechp
     jhp = JobHyperParams(php = php, imghp = imghp, opthp = state.opthp, rechp = rechp)
@@ -787,8 +827,8 @@ function evaluate_run_gpu(g, run_folder, tunehp::TuneHyperParams, evalhp::Evalua
     for spec in evalhp.baselines
         lens = library_lens(setup, spec, g, php, imghp; device, verbose)
         tuning = library_tuning(setup, lens, tunehp, g, jhp; verbose)
-        save_baselines_used(run_folder, setup, lens, tuning; role = "baseline $(lens_kind(spec)), $(basename(eval_dir))")
-        push!(cats, (; key = lens_kind(spec), label = "$(lens_kind(spec)) (tuned α, β)", geoms = lens.geoms, α = tuning.α, β = tuning.β,
+        save_baselines_used(run_folder, setup, lens, tuning; role = "baseline $(lens_label(spec)), $(basename(eval_dir))")
+        push!(cats, (; key = lens_label(spec), label = "$(lens_label(spec)) (tuned α, β)", geoms = lens.geoms, α = tuning.α, β = tuning.β,
                        PSF_scale = setup.PSF_scale, lens_dir = lens.dir, tuning_dir = tuning.dir, note = join(tuning.warnings, "; ")))
     end
     push!(cats, (; key = "endtoend_trained", label = "end-to-end (trained α, β)", geoms = final_geoms, α = state.α_opt, β = state.β_opt,
@@ -873,10 +913,10 @@ function evaluate_run_gpu(g, run_folder, tunehp::TuneHyperParams, evalhp::Evalua
             "  -- DIFFERENT from the setup's: the run's own α/β categories are scored at the run's scale, tuned ones at the setup's")
         println(io)
         f(x) = string(round(x, sigdigits = 4))
-        println(io, rpad("category", 34), lpad("α", 12), lpad("β", 12), lpad("mean L", 11), lpad("± s.e.", 11), lpad("L_T", 11), lpad("L_z", 11),
+        println(io, rpad("category", 44), lpad("α", 12), lpad("β", 12), lpad("mean L", 11), lpad("± s.e.", 11), lpad("L_T", 11), lpad("L_z", 11),
                 "   vs end-to-end (trained): mean ΔL ± s.e., # draws where end-to-end is better")
         for r in summary
-            println(io, rpad(r.category, 34), lpad(f(r.α), 12), lpad(f(r.β), 12), lpad(f(r.mean_L), 11), lpad(f(r.se_L), 11),
+            println(io, rpad(r.category, 44), lpad(f(r.α), 12), lpad(f(r.β), 12), lpad(f(r.mean_L), 11), lpad(f(r.se_L), 11),
                     lpad(f(r.mean_L_T), 11), lpad(f(r.mean_L_z), 11), "   ", r.mean_diff_vs_endtoend >= 0 ? "+" : "", f(r.mean_diff_vs_endtoend),
                     " ± ", f(r.se_diff_vs_endtoend), ", ", r.n_endtoend_better, "/", r.K)
         end
