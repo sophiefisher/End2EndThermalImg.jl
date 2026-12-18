@@ -666,6 +666,102 @@ function _plot_refine_history(Ls, sweep_best_L, savefile)
     plotclose()
 end
 
+"""
+    sweep_reconstructions_gpu(setup, lens, tunehp, g, jhp; draw = 1, verbose = true)
+
+Visual companion to a finished tuning (tdir = lens.dir/tune_..): reconstructs tuning draw `draw` at
+every (α, β) point of the tuning's broad sweep, and at its chosen point, with the same PSFs, noisy
+image and reconstruction settings, and saves into tdir
+  - sweep_reconstructions_Tmap.png, sweep_reconstructions_zmap.png: one panel per sweep point
+    (columns α, rows β, β increasing upwards as in sweep_heatmap.png; one colour scale per figure,
+    the ground truth's), titled with that reconstruction's L; the sweep's best point (by mean L over
+    the tuning set) outlined; the ground truth and the chosen point's reconstruction alongside
+  - sweep_reconstructions.jld2: the reconstructions, their L, and the L the tuning saved for them
+Each recomputed L is compared with the tuning's saved per-draw L (identical for a tuning made with
+the deterministic n2f kernels on the same node type). The tuning itself is not modified.
+Returns (; tdir, max_rel_diff, files).
+"""
+function sweep_reconstructions_gpu(setup, lens, tunehp::TuneHyperParams, g, jhp; draw = 1, verbose = true)
+    @unpack imghp = jhp
+    tdir = joinpath(lens.dir, tune_folder_name(tunehp))
+    _complete(tdir) || error("no finished tuning at $tdir")
+    saved = JLD2.load(joinpath(tdir, "result.jld2"))
+    αs, βs, rows = saved["sweep_α"], saved["sweep_β"], saved["rows"]
+    α_chosen, β_chosen = saved["α"], saved["β"]
+    1 <= draw <= tunehp.K || error("draw = $draw: the tuning set has $(tunehp.K) draws")
+    saved_L(α, β) = (i = findfirst(r -> r.α == α && r.β == β, rows); i === nothing ? NaN : getproperty(rows[i], Symbol("L_$draw")))
+
+    gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
+    gpu_compute_fftPSFs!(g.pm, g.gim, lens.geoms)
+    object, noise = tuning_set(imghp, tunehp)[draw]
+    noisy = gpu_make_noisy_image(g.gim, object, noise, imghp.noise_type)
+
+    function recon(α, β)
+        r = gpu_reconstruct_Tmap_and_zmap(g.gim, noisy, α, β, jhp; objective_scale = :auto)
+        L = sum(_L_parts(object, r.object_opt))
+        (; Tmap = Array(r.object_opt.Tmap), zmap = Array(r.object_opt.zmap), L, saved_L = saved_L(α, β),
+           iterations = length(r.objective_history), return_value = string(r.return_value))
+    end
+    t = @elapsed begin
+        grid = Matrix{Any}(undef, length(βs), length(αs))            # rows β, columns α
+        for (ia, α) in enumerate(αs), (ib, β) in enumerate(βs)
+            grid[ib, ia] = recon(α, β)
+            verbose && @info "sweep reconstruction" α β L = round(grid[ib, ia].L, sigdigits = 5) saved_L = round(grid[ib, ia].saved_L, sigdigits = 5)
+        end
+        chosen = recon(α_chosen, β_chosen)
+    end
+    all_recs = [vec(grid); chosen]
+    rel = [abs(r.L - r.saved_L) / abs(r.saved_L) for r in all_recs]
+    max_rel_diff = maximum(rel)
+    mean_L_grid = saved["sweep_mean_L"]
+    ib_best, ia_best = Tuple(argmin(mean_L_grid))
+
+    jldsave(joinpath(tdir, "sweep_reconstructions.jld2"); draw, sweep_α = αs, sweep_β = βs, object, noisy_image = Array(noisy),
+            grid, chosen, α_chosen, β_chosen, max_rel_diff, elapsed_s = t)
+    files = String[]
+    for (field, name, cmap, unit) in ((:Tmap, "Tmap", "magma", "T (K)"), (:zmap, "zmap", ColorMap(colorschemes[:devon].colors), "z (in units of php.wavcen)"))
+        truth = getproperty(object, field)
+        vmin, vmax = extrema(truth)
+        nb, na = length(βs), length(αs)
+        fig, axes = subplots(nb, na + 1; figsize = (2.0 * (na + 1) + 1.0, 2.0 * nb + 1.2), squeeze = false)
+        im = nothing
+        for (ia, α) in enumerate(αs), (ib, β) in enumerate(βs)
+            ax = axes[nb - ib, ia]                                   # β increasing upwards
+            r = grid[ib, ia]
+            im = ax.imshow(getproperty(r, field), cmap = cmap, vmin = vmin, vmax = vmax)
+            ax.set_title("L = $(round(r.L, sigdigits = 3))", fontsize = 9)
+            ax.set_xticks(Float64[]); ax.set_yticks(Float64[])
+            if (ib, ia) == (ib_best, ia_best)
+                for s in ("left", "right", "top", "bottom"); ax.spines[s].set_color("red"); ax.spines[s].set_linewidth(3); end
+            end
+            ib == 1 && ax.set_xlabel("α = $(round(α, sigdigits = 3))", fontsize = 9)
+            ia == 1 && ax.set_ylabel("β = $(round(β, sigdigits = 3))", fontsize = 9)
+        end
+        for ib in 1:nb
+            axes[ib - 1, 0].axis("off")
+        end
+        ax = axes[0, 0]; ax.axis("on")
+        ax.imshow(truth, cmap = cmap, vmin = vmin, vmax = vmax); ax.set_title("ground truth", fontsize = 9)
+        ax.set_xticks(Float64[]); ax.set_yticks(Float64[])
+        if nb >= 2
+            ax = axes[1, 0]; ax.axis("on")
+            ax.imshow(getproperty(chosen, field), cmap = cmap, vmin = vmin, vmax = vmax)
+            ax.set_title("chosen point\nL = $(round(chosen.L, sigdigits = 3))", fontsize = 9)
+            ax.set_xticks(Float64[]); ax.set_yticks(Float64[])
+            ax.set_xlabel("α = $(round(α_chosen, sigdigits = 3))\nβ = $(round(β_chosen, sigdigits = 3))", fontsize = 8)
+        end
+        fig.colorbar(im, ax = axes, shrink = 0.6, label = unit)
+        fig.suptitle("$(lens.kind) lens ($(lens.geoms_hash)), tuning draw $draw: reconstructed $name at every sweep point\n" *
+                     "(red outline: best sweep point by mean L over the $(tunehp.K) tuning draws)", fontsize = 11)
+        f = joinpath(tdir, "sweep_reconstructions_$name.png")
+        fig.savefig(f, dpi = 110, bbox_inches = "tight")
+        plotclose()
+        push!(files, f)
+    end
+    verbose && @info "Sweep reconstructions saved" tdir max_rel_diff minutes = round(t / 60, digits = 1)
+    (; tdir, max_rel_diff, files)
+end
+
 # ---------------------------------------------------------------------------------------------
 # the end-to-end job's starting point
 
