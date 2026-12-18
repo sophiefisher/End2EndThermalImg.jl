@@ -112,6 +112,45 @@ function _designed_lens(run_folder)
        design = (; objective_history = history, objective_opt, return_value = saved["return_value"], run_folder))
 end
 
+# The library calls lens_geoms with the setup too; specs that don't need it (everything except a
+# hyperspectral lens, whose design depends on the setup's PSF_scale) ignore it.
+lens_geoms(spec::AbstractLensSpec, php, imghp, setup; kwargs...) = lens_geoms(spec, php, imghp; kwargs...)
+
+lens_kind(::HyperspectralLens) = "hyperspectral"
+
+function lens_spec_text(s::HyperspectralLens, php, imghp)
+    ch = hyperspectral_channels(php, imghp, s.n_freqs, s.n_depths)
+    "spec = HyperspectralLens()\nn_freqs = $(s.n_freqs)\nn_depths = $(s.n_depths)\nα = $(s.α)\n" *
+    "optimize_α = $(s.optimize_α)\nα_decades = $(s.α_decades)\nnoise_scale = $(s.noise_scale)\nntrain = $(s.ntrain)\n" *
+    "seed = $(s.seed)\nmaxeval = $(s.maxeval)\nxtol_rel = $(s.xtol_rel)\ncg_reltol = $(s.cg_reltol)\ncg_maxiter = $(s.cg_maxiter)\n" *
+    (s.blur_px > 0 ? "blur_px = $(s.blur_px)\n" : "") *
+    "design_start = uniform\ntraining_objects = $(hyperspectral_training_objects_text(s.blur_px))\ntraining_noise = RelativeNoise, one fixed draw per object\n" *
+    "channel_wavelengths_μm = $(join(ch.λ_μm, ", "))\nchannel_depths_μm = $(join(ch.z_μm, ", "))\n"
+end
+
+function lens_geoms(s::HyperspectralLens, php, imghp, setup; device = CuArray, force_redesign = false, verbose = true)
+    ch = hyperspectral_channels(php, imghp, s.n_freqs, s.n_depths)
+    match = force_redesign ? nothing : find_matching_hyperspectral_design(php, imghp, hyperspectral_design_settings(s, ch, setup.PSF_scale))
+    if match === nothing
+        verbose && @info "No matching hyperspectral design in inversedesign/; designing one" s
+        match = design_hyperspectral_lens_gpu(php, imghp, s, setup.PSF_scale; device, verbose).run_folder
+    else
+        verbose && @info "Using hyperspectral design from inversedesign/" match
+    end
+    saved = JLD2.load(joinpath(match, "results.jld2"))
+    # designs from before summary.txt existed have no summary (and a training-only loss plot)
+    summary_file = joinpath(match, "summary.txt")
+    # the design returns its best evaluation, so the optimal objective is the history's minimum
+    history = saved["loss_history"]
+    (; geoms = unflatten_square_matrix(saved["geoms_opt_flat"]), source = match,
+       design = (; objective_history = history, objective_opt = isempty(history) ? NaN : minimum(history),
+                 return_value = saved["return_value"], run_folder = match,
+                 summary = isfile(summary_file) ? read(summary_file, String) : "",
+                 history_plot = haskey(saved, "test_loss_history") ? joinpath(match, "loss_history.png") : ""))
+end
+lens_geoms(s::HyperspectralLens, php, imghp; kwargs...) =
+    error("a HyperspectralLens is designed at the setup's PSF_scale -- get it through the library (library_lens), which passes the setup")
+
 # ---------------------------------------------------------------------------------------------
 # hashing, locks, small file helpers
 
@@ -306,11 +345,17 @@ function _create_lens_entry(setup, g, geoms, php, imghp; kind, spec_text, source
         if design !== nothing
             println(io, "design: ", length(design.objective_history), " evaluations, return value ", design.return_value,
                     ", optimal objective ", design.objective_opt)
+            isempty(get(design, :summary, "")) || print(io, "design summary:\n", design.summary)
         end
         println(io, isempty(spec_text) ? "spec: none (found by geoms hash)" : "spec:\n" * spec_text)
     end
     plot_geoms(geoms_flat, php; savefile = joinpath(dir, "geoms.png"))
-    isempty(design_history) || plot_objective_function_history(design_history; savefile = joinpath(dir, "design_objective_history.png"))
+    history_plot = design === nothing ? "" : get(design, :history_plot, "")
+    if !isempty(history_plot) && isfile(history_plot)
+        cp(history_plot, joinpath(dir, "design_objective_history.png"); force = true)   # training and test loss
+    else
+        isempty(design_history) || plot_objective_function_history(design_history; savefile = joinpath(dir, "design_objective_history.png"))
+    end
     gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
     PSFs = gpu_PSFs_at(g, geoms)
     lens_title = "$kind lens ($geoms_hash), PSF_scale = $(round(setup.PSF_scale, sigdigits = 4))"
@@ -349,7 +394,7 @@ function library_lens(setup, spec::AbstractLensSpec, g, php, imghp; force_redesi
             hit = _find_lens_by_spec(setup.dir, spec_text)
             hit === nothing || return _load_lens(hit)
         end
-        lg = lens_geoms(spec, php, imghp; device, force_redesign, verbose)
+        lg = lens_geoms(spec, php, imghp, setup; device, force_redesign, verbose)
         heartbeat()
         _create_lens_entry(setup, g, lg.geoms, php, imghp; kind = lens_kind(spec), spec_text, source = lg.source, design = lg.design, verbose)
     end

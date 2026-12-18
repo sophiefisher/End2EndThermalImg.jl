@@ -6,7 +6,7 @@ module End2EndThermalImg
 
     # prepare.jl
     export PhysicsHyperParams, ImagingHyperParams, OptimizeHyperParams, ReconstructionHyperParams, JobHyperParams
-    export TuneHyperParams, EvaluateHyperParams, UniformLens, MonochromaticLens, AchromaticLens
+    export TuneHyperParams, EvaluateHyperParams, UniformLens, MonochromaticLens, AchromaticLens, HyperspectralLens
     export UniformlyRandomObject, UniformlyRandomTFixedDepthObject, GaussianObject, LoadedObject
     export FixedNoise, RelativeNoise, apply_noise
     export flatten_object, get_wavcen
@@ -93,5 +93,6 @@ module End2EndThermalImg
     include("gpu_run.jl")
     include("gpu_inversedesign.jl")
     include("gpu_baselines.jl")
+    include("gpu_hyperspectral.jl")
 
 end
