@@ -27,6 +27,10 @@ const E = End2EndThermalImg
 #   E2E_LEARNING_RATE    override opthp.learning_rate (Adam; geoms, and α/β unless the next is set)
 #   E2E_LEARNING_RATE_AB override opthp.learning_rate_αβ (Adam rate for log α / log β only). Both
 #                        also apply when resuming (the restored Adam moments are kept)
+#   E2E_GEOMS_INIT       override the starting lens (opthp.geoms_init): uniform, monochromatic or
+#                        achromatic (UniformLens() / MonochromaticLens() / AchromaticLens(), from the
+#                        baseline library). With α/β :tuned they are then this lens's tuned values.
+#                        Not allowed when resuming (the run continues from its own lens)
 #   E2E_RESUME_FROM      a run folder (optdata/opt_<datetime>) to continue from its latest checkpoint,
 #                        into a new run folder -- see resume_and_save_outer_optimization_gpu. Its own
 #                        php/imghp/opthp/rechp/PSF_scale are used; E2E_ALPHA_INIT/BETA_INIT are ignored,
@@ -69,6 +73,14 @@ zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9"))
 opthp_overrides = (; (haskey(ENV, "E2E_MAXEVAL") ? (; maxeval = parse(Int, ENV["E2E_MAXEVAL"])) : (;))...,
                      (haskey(ENV, "E2E_LEARNING_RATE") ? (; learning_rate = parse(Float64, ENV["E2E_LEARNING_RATE"])) : (;))...,
                      (haskey(ENV, "E2E_LEARNING_RATE_AB") ? (; learning_rate_αβ = parse(Float64, ENV["E2E_LEARNING_RATE_AB"])) : (;))...)
+# E2E_GEOMS_INIT: override the starting lens (a fresh run only)
+if haskey(ENV, "E2E_GEOMS_INIT")
+    isempty(resume_from) || error("E2E_GEOMS_INIT cannot be used with E2E_RESUME_FROM (the run continues from its own lens)")
+    name = ENV["E2E_GEOMS_INIT"]
+    spec = name == "uniform" ? UniformLens() : name == "monochromatic" ? MonochromaticLens() : name == "achromatic" ? AchromaticLens() :
+           error("E2E_GEOMS_INIT: unknown lens \"$name\" (expected uniform, monochromatic or achromatic)")
+    opthp_overrides = (; opthp_overrides..., geoms_init = spec, geoms_init_type = "")
+end
 if !isempty(opthp_overrides)
     println("opthp overrides from the environment: ", opthp_overrides)
     opthp = OptimizeHyperParams(opthp; opthp_overrides...)
