@@ -667,7 +667,7 @@ function _plot_refine_history(Ls, sweep_best_L, savefile)
 end
 
 """
-    sweep_reconstructions_gpu(setup, lens, tunehp, g, jhp; draw = 1, verbose = true)
+    sweep_reconstructions_gpu(setup, lens, tunehp, g, jhp; draw = 1, test_object = "", verbose = true)
 
 Visual companion to a finished tuning (tdir = lens.dir/tune_..): reconstructs tuning draw `draw` at
 every (α, β) point of the tuning's broad sweep, and at its chosen point, with the same PSFs, noisy
@@ -679,21 +679,36 @@ image and reconstruction settings, and saves into tdir
   - sweep_reconstructions.jld2: the reconstructions, their L, and the L the tuning saved for them
 Each recomputed L is compared with the tuning's saved per-draw L (identical for a tuning made with
 the deterministic n2f kernels on the same node type). The tuning itself is not modified.
+test_object = "MIT" or "Gaussian" (default_extra_test_objects): reconstruct that object instead, with
+the same seeded noise as the end-of-run evaluation's reconstructions of it; files are then named
+sweep_reconstructions_<test_object>_{Tmap,zmap}.png / .jld2, the panel with the lowest L for that
+object is also outlined (green), and there is no saved L to compare with (max_rel_diff = NaN).
 Returns (; tdir, max_rel_diff, files).
 """
-function sweep_reconstructions_gpu(setup, lens, tunehp::TuneHyperParams, g, jhp; draw = 1, verbose = true)
-    @unpack imghp = jhp
+function sweep_reconstructions_gpu(setup, lens, tunehp::TuneHyperParams, g, jhp; draw = 1, test_object = "", verbose = true)
+    @unpack php, imghp = jhp
     tdir = joinpath(lens.dir, tune_folder_name(tunehp))
     _complete(tdir) || error("no finished tuning at $tdir")
     saved = JLD2.load(joinpath(tdir, "result.jld2"))
     αs, βs, rows = saved["sweep_α"], saved["sweep_β"], saved["rows"]
     α_chosen, β_chosen = saved["α"], saved["β"]
     1 <= draw <= tunehp.K || error("draw = $draw: the tuning set has $(tunehp.K) draws")
-    saved_L(α, β) = (i = findfirst(r -> r.α == α && r.β == β, rows); i === nothing ? NaN : getproperty(rows[i], Symbol("L_$draw")))
+    on_draw = isempty(test_object)
+    saved_L(α, β) = (i = findfirst(r -> r.α == α && r.β == β, rows); (!on_draw || i === nothing) ? NaN : getproperty(rows[i], Symbol("L_$draw")))
 
     gpu_set_PSF_scale!(g.pm, setup.PSF_scale)
     gpu_compute_fftPSFs!(g.pm, g.gim, lens.geoms)
-    object, noise = tuning_set(imghp, tunehp)[draw]
+    if on_draw
+        object, noise = tuning_set(imghp, tunehp)[draw]
+    else
+        extras = default_extra_test_objects(php, imghp)
+        i = findfirst(p -> first(p) == test_object, extras)
+        i === nothing && error("test_object = \"$test_object\": expected one of $(first.(extras))")
+        (_, _), extra_draws = _draw_test_objects(php, imghp, extras[i:i])
+        object, noise = last(only(extra_draws))
+    end
+    what = on_draw ? "tuning draw $draw" : "$test_object test object"
+    prefix = on_draw ? "sweep_reconstructions" : "sweep_reconstructions_$(test_object)"
     noisy = gpu_make_noisy_image(g.gim, object, noise, imghp.noise_type)
 
     function recon(α, β)
@@ -712,11 +727,13 @@ function sweep_reconstructions_gpu(setup, lens, tunehp::TuneHyperParams, g, jhp;
     end
     all_recs = [vec(grid); chosen]
     rel = [abs(r.L - r.saved_L) / abs(r.saved_L) for r in all_recs]
-    max_rel_diff = maximum(rel)
+    max_rel_diff = on_draw ? maximum(rel) : NaN
     mean_L_grid = saved["sweep_mean_L"]
     ib_best, ia_best = Tuple(argmin(mean_L_grid))
+    # for a test object: also the panel with the lowest L for that object (may differ from the tuning's best)
+    ib_obj, ia_obj = Tuple(argmin([isfinite(r.L) ? r.L : Inf for r in grid]))
 
-    jldsave(joinpath(tdir, "sweep_reconstructions.jld2"); draw, sweep_α = αs, sweep_β = βs, object, noisy_image = Array(noisy),
+    jldsave(joinpath(tdir, "$prefix.jld2"); draw = on_draw ? draw : 0, test_object, sweep_α = αs, sweep_β = βs, object, noisy_image = Array(noisy),
             grid, chosen, α_chosen, β_chosen, max_rel_diff, elapsed_s = t)
     files = String[]
     for (field, name, cmap, unit) in ((:Tmap, "Tmap", "magma", "T (K)"), (:zmap, "zmap", ColorMap(colorschemes[:devon].colors), "z (in units of php.wavcen)"))
@@ -733,6 +750,10 @@ function sweep_reconstructions_gpu(setup, lens, tunehp::TuneHyperParams, g, jhp;
             ax.set_xticks(Float64[]); ax.set_yticks(Float64[])
             if (ib, ia) == (ib_best, ia_best)
                 for s in ("left", "right", "top", "bottom"); ax.spines[s].set_color("red"); ax.spines[s].set_linewidth(3); end
+            end
+            if !on_draw && (ib, ia) == (ib_obj, ia_obj)
+                both = (ib, ia) == (ib_best, ia_best)
+                for s in (both ? ("left", "top") : ("left", "right", "top", "bottom")); ax.spines[s].set_color("limegreen"); ax.spines[s].set_linewidth(3); end
             end
             ib == 1 && ax.set_xlabel("α = $(round(α, sigdigits = 3))", fontsize = 9)
             ia == 1 && ax.set_ylabel("β = $(round(β, sigdigits = 3))", fontsize = 9)
@@ -751,9 +772,11 @@ function sweep_reconstructions_gpu(setup, lens, tunehp::TuneHyperParams, g, jhp;
             ax.set_xlabel("α = $(round(α_chosen, sigdigits = 3))\nβ = $(round(β_chosen, sigdigits = 3))", fontsize = 8)
         end
         fig.colorbar(im, ax = axes, shrink = 0.6, label = unit)
-        fig.suptitle("$(lens.kind) lens ($(lens.geoms_hash)), tuning draw $draw: reconstructed $name at every sweep point\n" *
-                     "(red outline: best sweep point by mean L over the $(tunehp.K) tuning draws)", fontsize = 11)
-        f = joinpath(tdir, "sweep_reconstructions_$name.png")
+        fig.suptitle("$(lens.kind) lens ($(lens.geoms_hash)), $what: reconstructed $name at every sweep point\n" *
+                     "(red outline: best sweep point by mean L over the $(tunehp.K) tuning draws" *
+                     (on_draw ? ")" : (ib_obj, ia_obj) == (ib_best, ia_best) ? "; it is also the sweep point with the lowest L for the $test_object object: green top and left edges)" :
+                                     "; green outline: sweep point with the lowest L for the $test_object object)"), fontsize = 11)
+        f = joinpath(tdir, "$(prefix)_$name.png")
         fig.savefig(f, dpi = 110, bbox_inches = "tight")
         plotclose()
         push!(files, f)

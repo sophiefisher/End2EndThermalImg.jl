@@ -18,6 +18,8 @@ const E = End2EndThermalImg
 #                entry in this setup's library folder (e.g. hyperspectral_9b4f6937); each must
 #                already have a finished tuning (default monochromatic)
 #   E2E_DRAW     which tuning draw to reconstruct (default 1, the object of reconstruction_1.png)
+#   E2E_TEST_OBJECT  MIT or Gaussian: reconstruct that test object instead of a tuning draw (same
+#                seeded noise as the end-of-run evaluation); saved as sweep_reconstructions_<name>_*
 #   E2E_ZCHUNK   PSF depths per batched n2f FFT (default 9)
 #   E2E_DEVICE   "cpu": run the GPU code on the CPU (device = Array), for testing on a small problem
 
@@ -32,6 +34,7 @@ include(params_file)
 tunehp = @isdefined(tunehp) ? tunehp : TuneHyperParams()
 lens_names = split(get(ENV, "E2E_LENS", "monochromatic"), '+'; keepempty = false)
 draw = parse(Int, get(ENV, "E2E_DRAW", "1"))
+test_object = get(ENV, "E2E_TEST_OBJECT", "")
 device = get(ENV, "E2E_DEVICE", "gpu") == "cpu" ? Array : CuArray
 
 @time g = E.gpu_setup(php, imghp; zchunk = parse(Int, get(ENV, "E2E_ZCHUNK", "9")), device)
@@ -46,9 +49,9 @@ for name in lens_names
     hit === nothing && error("no library entry for $name in $(setup.dir)")
     lens = E._load_lens(hit)
     println("\n--- ", E.lens_label(spec), " lens: ", lens.dir, " ---")
-    out = E.sweep_reconstructions_gpu(setup, lens, tunehp, g, jhp; draw)
+    out = E.sweep_reconstructions_gpu(setup, lens, tunehp, g, jhp; draw, test_object)
     println("tuning_folder = ", out.tdir)
-    println("largest rel. difference from the tuning's saved L = ", out.max_rel_diff,
+    isempty(test_object) && println("largest rel. difference from the tuning's saved L = ", out.max_rel_diff,
             out.max_rel_diff <= 1e-6 ? "   (reproduced)" : "   (NOT reproduced exactly -- see the log)")
     foreach(f -> println("saved ", f), out.files)
 end
